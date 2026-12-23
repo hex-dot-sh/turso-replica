@@ -1,0 +1,5 @@
+@deriving(Query.Table)
+@name("projects")
+pub type project = {@primary @autoIncrement id: int, title: string}
+
+pub let schema = Sqlite.schema("tenant", [projects])

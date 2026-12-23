@@ -1,0 +1,132 @@
+// `update` and `delete` after `sortBy`, `take` and `skip`, on any
+// database: the rows written are those whose primary key is
+// in the select of the chain, sorted as Hex sorts (`None` first, strings
+// by bytes), with a filter before or after `take`, a number from outside,
+// a UUID key, `Query.run` and a transaction. The rows a write gives back
+// come in the database's order, so they are sorted here. `limited` prints
+// the same lines on SQLite (`e2e.rs`) and on PostgreSQL (`package.rs`,
+// through `scripts/postgres.sh`), where one program runs it on both.
+
+@deriving(Query.Table)
+@name("members")
+type member = {
+  @primary @uuid id: string,
+  @unique email: string,
+  rank: int,
+}
+
+@deriving(Query.Table)
+@name("notes")
+type note = {
+  @primary @autoIncrement id: int,
+  title: string,
+  likes: int,
+  seenAt?: Date.t,
+}
+
+let postgresTables = [
+  "drop table if exists \"notes\";\n",
+  "drop table if exists \"members\";\n",
+  "create table \"members\" (\n",
+  "  \"id\" uuid not null primary key default gen_random_uuid(),\n",
+  "  \"email\" text collate \"C\" not null unique,\n",
+  "  \"rank\" bigint not null\n",
+  ");\n",
+  "create table \"notes\" (\n",
+  "  \"id\" bigint not null primary key generated always as identity,\n",
+  "  \"title\" text collate \"C\" not null,\n",
+  "  \"likes\" bigint not null,\n",
+  "  \"seen_at\" timestamptz\n",
+  ");",
+]->Array.join("")
+
+let sqliteTables = [
+  "drop table if exists \"notes\";\n",
+  "drop table if exists \"members\";\n",
+  "create table \"members\" (\n",
+  "  \"id\" text not null primary key default (lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-' || substr('89ab', 1 + (abs(random()) % 4), 1) || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6)))),\n",
+  "  \"email\" text not null unique,\n",
+  "  \"rank\" integer not null\n",
+  ");\n",
+  "create table \"notes\" (\n",
+  "  \"id\" integer not null primary key,\n",
+  "  \"title\" text not null,\n",
+  "  \"likes\" integer not null,\n",
+  "  \"seen_at\" text\n",
+  ");",
+]->Array.join("")
+
+let ids = (rows: array<note>): array<int> => rows->Array.map(n => n.id)->Array.toSorted(compare)
+
+// The notes left, by id.
+let left = (db: Sql.t<'d>): result<array<(int, string, int)>, Sql.sqlError> =>
+  db->Query.all(notes->Query.sortBy(n => n.id, Query.Asc)->Query.map(n => (n.id, n.title, n.likes)))
+
+pub let limited = (db: Sql.t<'d>): result<array<string>, Sql.sqlError> => {
+  let mut out = []
+  let tables = if db.dialect == "postgres" { postgresTables } else { sqliteTables }
+  Sql.executeMultiple(db, tables)?
+
+  // Titles whose order by bytes differs from a dictionary's: "B" < "a" < "b".
+  let rows = [
+    ("b", 1, Some(1700000000000)),
+    ("B", 2, None),
+    ("a", 3, Some(1600000000000)),
+    ("c", 4, None),
+    ("d", 5, Some(1800000000000)),
+    ("e", 6, Some(1500000000000)),
+    ("f", 7, Some(1650000000000)),
+    ("g", 8, None),
+  ]
+  for (title, likes, seen) in rows {
+    let _ = db->Query.run(Query.insert(notes, {title, likes, seenAt: ?seen->Option.map(Date.fromTime)}))?
+  }
+
+  // The first by title, by bytes: "B".
+  let first = db->Query.all(notes->Query.sortBy(n => n.title, Query.Asc)->Query.take(1)->Query.delete)?
+  out->Array.push(`by bytes: ${first->Array.map(n => n.title)}`)
+
+  // `None` sorts first: the two not seen, then by id (the last `sortBy`
+  // sorts first).
+  let unseen = db->Query.all(
+    notes
+    ->Query.sortBy(n => n.id, Query.Asc)
+    ->Query.sortBy(n => n.seenAt, Query.Asc)
+    ->Query.take(2)
+    ->Query.update(n => {...n, likes: n.likes + 100}),
+  )?
+  out->Array.push(`none first: ${ids(unseen)} ${left(db)?}`)
+
+  // Descending, `None` comes last: the latest seen.
+  let latest = db->Query.first(notes->Query.sortBy(n => n.seenAt, Query.Desc)->Query.take(1)->Query.delete)?
+  out->Array.push(`latest: ${latest->Option.map(n => n.title)}`)
+
+  // A filter, then a page from a number from outside, counted by `run`.
+  let skip = 1
+  let paged = db->Query.run(
+    notes->Query.filter(n => n.likes < 100)->Query.sortBy(n => n.likes, Query.Desc)->Query.skip(skip)->Query.take(2)->Query.update(n => {...n, likes: n.likes * 10}),
+  )?
+  out->Array.push(`paged: ${paged} ${left(db)?}`)
+
+  // A filter after `take`: of the first three by id, those liked over 100.
+  let inside = db->Query.all(
+    notes->Query.sortBy(n => n.id, Query.Asc)->Query.take(3)->Query.filter(n => n.likes > 100)->Query.delete,
+  )?
+  out->Array.push(`inside: ${ids(inside)} ${left(db)?}`)
+
+  // Rolled back by an `Error`.
+  let undone = Sql.transaction(db, tx => {
+    let n = tx->Query.run(notes->Query.sortBy(n => n.likes, Query.Asc)->Query.take(10)->Query.delete)?
+    Error(Sql.Decode(`deleted ${n}, then changed my mind`))
+  })
+  out->Array.push(`undone: ${undone} ${left(db)?}`)
+
+  // A UUID key, and `skip` alone.
+  for (email, rank) in [("x@example.com", 3), ("y@example.com", 1), ("z@example.com", 2)] {
+    let _ = db->Query.run(Query.insert(members, {email, rank}))?
+  }
+  let lowest = db->Query.all(members->Query.sortBy(m => m.rank, Query.Desc)->Query.skip(2)->Query.delete)?
+  let kept = db->Query.all(members->Query.sortBy(m => m.email, Query.Asc)->Query.map(m => m.email))?
+  out->Array.push(`members: ${lowest->Array.map(m => m.email)} ${kept}`)
+  Ok(out)
+}

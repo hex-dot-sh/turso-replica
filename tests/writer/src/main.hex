@@ -1,0 +1,62 @@
+// The first port from 7391 at which `connect` listens.
+let writerAt = (
+  url: string,
+  writer: (int) => Turso.writer,
+): result<(Turso.t, int), Sql.sqlError> => {
+  for port in 7391 to 7490 {
+    switch Turso.connect(url, ~replication=Turso.Writer(writer(port))) {
+    | Ok(db) => return Ok((db, port))
+    | Error(e) if `${e}`->String.includes("in use") => ()
+    | Error(e) => return Error(e)
+    }
+  }
+  Error(Sql.Connection("no port free from 7391 to 7490"))
+}
+
+// The first bytes a writer sends, plain or over TLS.
+let greeting = (data: option<bytes>): string =>
+  switch data {
+  | Some(d) => {
+    let first = Bytes.toString(Bytes.slice(d, 0, 8))->Result.getOr("?")
+    `${first}, ${Bytes.length(d)} bytes`
+  }
+  | None => "nothing"
+  }
+
+pub let main = (args: array<string>): result<unit, Sql.sqlError> => {
+  let dir = args->Array.unsafeGet(0)
+  let (db, port) = writerAt(
+    `file:${dir}/app.db`,
+    port => {listen: `127.0.0.1:${port}`, token: "secret"},
+  )?
+  db->Sql.executeMultiple("create table t (x); insert into t values (1)")?
+  let plain = switch Net.connect(~port) {
+  | Ok(socket) => greeting(Net.Socket.read(socket)->Result.getOr(None))
+  | Error(e) => Net.message(e)
+  }
+  Console.log(`plain: ${plain}`)
+  Console.log(db->Sql.execute("select count(*) from t", [])?.rows)
+  let read = (i: int): string => Fs.readText(args->Array.unsafeGet(i))->Result.getOr("")
+  let identity: Turso.identity = {cert: read(1), key: read(2)}
+  let (_, tlsPort) = writerAt(
+    `file:${dir}/tls.db`,
+    port => {listen: `127.0.0.1:${port}`, token: "secret", tls: identity, keep: 0},
+  )?
+  let ca = read(3)
+  let secured = switch Tls.connect(~host="localhost", ~port=tlsPort, ~ca) {
+  | Ok(socket) => greeting(Tls.Socket.read(socket)->Result.getOr(None))
+  | Error(e) => Tls.message(e)
+  }
+  Console.log(`tls: ${secured}`)
+  let role = Turso.Writer({listen: "127.0.0.1:0", token: "secret"})
+  Console.log(Turso.connect(`file:${dir}/wal.db`, ~mvcc=false, ~replication=role))
+  let empty = Turso.Writer({listen: "127.0.0.1:0", token: ""})
+  Console.log(Turso.connect(`file:${dir}/empty.db`, ~replication=empty))
+  Console.log(Turso.connect("sqlite::memory:", ~replication=role))
+  let taken = Turso.Writer({listen: `127.0.0.1:${port}`, token: "secret"})
+  switch Turso.connect(`file:${dir}/taken.db`, ~replication=taken) {
+  | Error(e) => Console.log(`taken: ${`${e}`->String.includes("cannot listen")}`)
+  | Ok(_) => Console.log("taken: listened twice")
+  }
+  Ok()
+}

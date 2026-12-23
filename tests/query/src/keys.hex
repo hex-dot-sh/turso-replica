@@ -1,0 +1,148 @@
+// Rows updated and deleted after `sortBy`, `take` and `skip` in tables
+// without a primary key: by a required `@unique`
+// field (not the optional one before it), and by a `@unique([...])` of
+// the type, as a row value `("hall", "row", "number") in (select ...)`.
+// The tables are created by the DDL `Query.Table` writes for them, with
+// their indexes and the unique key over three columns, which refuses a
+// second row of the same key. The rows a write gives back come in the
+// database's order, so they are sorted here. `keys` prints the same lines
+// on SQLite (`e2e.rs`) and on PostgreSQL (`package.rs`, through
+// `scripts/postgres.sh`), where one program runs it on both.
+
+@deriving(Query.Table)
+@name("handles")
+type handle = {
+  @unique nick?: string,
+  @unique @column("login") name: string,
+  @index rank: int,
+}
+
+@deriving(Query.Table)
+@name("seats")
+@unique(["hall", "row", "number"])
+@index(["guest", "row"])
+type seat = {
+  hall: string,
+  row: int,
+  number: int,
+  guest: string,
+}
+
+let postgresTables = [
+  "drop table if exists \"handles\";\n",
+  "drop table if exists \"seats\";\n",
+  "create table \"handles\" (\n",
+  "  \"nick\" text collate \"C\" unique,\n",
+  "  \"login\" text collate \"C\" not null unique,\n",
+  "  \"rank\" bigint not null\n",
+  ");\n",
+  "create index \"handles_rank_idx\" on \"handles\" (\"rank\");\n",
+  "create table \"seats\" (\n",
+  "  \"hall\" text collate \"C\" not null,\n",
+  "  \"row\" bigint not null,\n",
+  "  \"number\" bigint not null,\n",
+  "  \"guest\" text collate \"C\" not null\n",
+  ");\n",
+  "create index \"seats_guest_row_idx\" on \"seats\" (\"guest\", \"row\");\n",
+  "create unique index \"seats_hall_row_number_key\" on \"seats\" (\"hall\", \"row\", \"number\");",
+]->Array.join("")
+
+let sqliteTables = [
+  "drop table if exists \"handles\";\n",
+  "drop table if exists \"seats\";\n",
+  "create table \"handles\" (\n",
+  "  \"nick\" text unique,\n",
+  "  \"login\" text not null unique,\n",
+  "  \"rank\" integer not null\n",
+  ");\n",
+  "create index \"handles_rank_idx\" on \"handles\" (\"rank\");\n",
+  "create table \"seats\" (\n",
+  "  \"hall\" text not null,\n",
+  "  \"row\" integer not null,\n",
+  "  \"number\" integer not null,\n",
+  "  \"guest\" text not null\n",
+  ");\n",
+  "create index \"seats_guest_row_idx\" on \"seats\" (\"guest\", \"row\");\n",
+  "create unique index \"seats_hall_row_number_key\" on \"seats\" (\"hall\", \"row\", \"number\");",
+]->Array.join("")
+
+let refused = (r: result<'a, Sql.sqlError>): bool =>
+  switch r {
+  | Error(Sql.Database(_)) => true
+  | _ => false
+  }
+
+let names = (rows: array<handle>): array<string> => rows->Array.map(h => h.name)->Array.toSorted(compare)
+
+// The handles left, by name.
+let handlesLeft = (db: Sql.t<'d>): result<array<(string, int)>, Sql.sqlError> =>
+  db->Query.all(handles->Query.sortBy(h => h.name, Query.Asc)->Query.map(h => (h.name, h.rank)))
+
+let seatsOf = (rows: array<seat>): array<(string, int, int)> =>
+  rows->Array.map(s => (s.hall, s.row, s.number))->Array.toSorted(compare)
+
+// The seats left, by hall, row and number.
+let seatsLeft = (db: Sql.t<'d>): result<array<(string, int, int, string)>, Sql.sqlError> =>
+  db->Query.all(
+    seats
+    ->Query.sortBy(s => s.number, Query.Asc)
+    ->Query.sortBy(s => s.row, Query.Asc)
+    ->Query.sortBy(s => s.hall, Query.Asc)
+    ->Query.map(s => (s.hall, s.row, s.number, s.guest)),
+  )
+
+pub let keys = (db: Sql.t<'d>): result<array<string>, Sql.sqlError> => {
+  let mut out = []
+  let tables = if db.dialect == "postgres" { postgresTables } else { sqliteTables }
+  Sql.executeMultiple(db, tables)?
+
+  // By the required `@unique` field, `login`: "B" sorts before "a".
+  let people = [(Some("x"), "ann", 3), (None, "B", 1), (None, "cy", 2), (Some("y"), "di", 4), (None, "eve", 5)]
+  for (nick, name, rank) in people {
+    let _ = db->Query.run(Query.insert(handles, {nick: ?nick, name, rank}))?
+  }
+  let lowest = db->Query.all(handles->Query.sortBy(h => h.rank, Query.Asc)->Query.take(1)->Query.delete)?
+  out->Array.push(`lowest: ${names(lowest)} ${handlesLeft(db)?}`)
+  let skip = 2
+  let raised = db->Query.all(
+    handles->Query.sortBy(h => h.name, Query.Asc)->Query.skip(skip)->Query.update(h => {...h, rank: h.rank * 10}),
+  )?
+  out->Array.push(`raised: ${names(raised)} ${handlesLeft(db)?}`)
+  let unnamed = db->Query.run(handles->Query.filter(h => h.nick == None)->Query.sortBy(h => h.rank, Query.Desc)->Query.take(1)->Query.delete)?
+  let again = refused(db->Query.run(Query.insert(handles, {name: "ann", rank: 0})))
+  out->Array.push(`unnamed: ${unnamed} ${handlesLeft(db)?} refused: ${again}`)
+
+  // By the unique key over three columns.
+  let places = [
+    ("A", 1, 1, "ana"),
+    ("A", 1, 2, "bo"),
+    ("A", 2, 1, "cy"),
+    ("B", 1, 1, "di"),
+    ("B", 2, 2, "eve"),
+    ("B", 3, 1, "fay"),
+  ]
+  for (hall, row, number, guest) in places {
+    let _ = db->Query.run(Query.insert(seats, {hall, row, number, guest}))?
+  }
+  let taken = refused(db->Query.run(Query.insert(seats, {hall: "A", row: 1, number: 2, guest: "gus"})))
+  out->Array.push(`taken: ${taken}`)
+  let back = db->Query.all(
+    seats->Query.sortBy(s => s.hall, Query.Desc)->Query.sortBy(s => s.row, Query.Desc)->Query.take(2)->Query.delete,
+  )?
+  out->Array.push(`back: ${seatsOf(back)} ${seatsLeft(db)?}`)
+  let guest = "hal"
+  let moved = db->Query.all(
+    seats
+    ->Query.filter(s => s.hall == "A")
+    ->Query.sortBy(s => s.number, Query.Desc)
+    ->Query.sortBy(s => s.row, Query.Asc)
+    ->Query.take(1)
+    ->Query.update(s => {...s, guest}),
+  )?
+  out->Array.push(`moved: ${seatsOf(moved)} ${seatsLeft(db)?}`)
+  let paged = db->Query.run(
+    seats->Query.sortBy(s => s.guest, Query.Asc)->Query.skip(1)->Query.take(2)->Query.filter(s => s.row == 1)->Query.delete,
+  )?
+  out->Array.push(`paged: ${paged} ${seatsLeft(db)?}`)
+  Ok(out)
+}

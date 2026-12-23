@@ -1,0 +1,72 @@
+// The first port from 7391 at which the writer listens.
+let writerAt = (url: string): result<(Turso.t, int), Sql.sqlError> => {
+  for port in 7391 to 7490 {
+    let role = Turso.Writer({listen: `127.0.0.1:${port}`, token: "secret"})
+    switch Turso.connect(url, ~replication=role) {
+    | Ok(db) => return Ok((db, port))
+    | Error(e) if `${e}`->String.includes("in use") => ()
+    | Error(e) => return Error(e)
+    }
+  }
+  Error(Sql.Connection("no port free from 7391 to 7490"))
+}
+
+let titles = (db: Turso.t): result<array<string>, Sql.sqlError> => {
+  let all = Tenant.projects->Query.sortBy(p => p.id, Query.Asc)
+  Ok(db->Query.all(all)?->Array.map(p => p.title))
+}
+
+pub let main = (args: array<string>): result<unit, Sql.sqlError> => {
+  let dir = args->Array.unsafeGet(0)
+  let (writer, port) = writerAt(`file:${dir}/app.db`)?
+  let role = Turso.Replica({writer: `127.0.0.1:${port}`, token: "secret"})
+  let replica = Turso.connect(`file:${dir}/replica.db`, ~replication=role)?
+  // The replica waits for the migration, which the writer runs.
+  let (waited, ran) = Task.both(
+    () => replica->Query.migrate(Tenant.schema),
+    () => {
+      Task.sleep(~ms=200)
+      writer->Query.migrate(Tenant.schema)
+    },
+  )
+  Console.log(`writer: ${ran->Result.isOk}, replica: ${waited->Result.isOk}`)
+  let _ = writer->Query.run(Query.insert(Tenant.projects, {title: "ana"}))?
+  // Read after write: the position the writer gives, through text as a
+  // cookie carries it, is waited for on the replica.
+  let cookie = Turso.Position.toString(Turso.position(writer))
+  let Some(at) = Turso.Position.fromString(cookie) else {
+    return Error(Sql.Connection(`${cookie} is not a position`))
+  }
+  replica->Turso.waitFor(at)?
+  Console.log(`replica reads: ${titles(replica)?->Array.join(", ")}`)
+  let same = Turso.Position.toString(Turso.position(replica)) == cookie
+  Console.log(`replica at the writer's position: ${same}`)
+  switch (Turso.replication(writer), Turso.replication(replica)) {
+  | (Some(w), Some(r)) => {
+    let roles = `${w.role == Turso.Writing}, ${r.role == Turso.Following}`
+    let connected = Array.length(w.replicas)
+    Console.log(`roles: ${roles}, replicas: ${connected}, connected: ${r.connected}, ready: ${w.ready}, ${r.ready}`)
+    Console.log(`writer named: ${r.writer == `127.0.0.1:${port}`}`)
+  }
+  | _ => Console.log("no replication")
+  }
+  let ahead = Turso.Position.fromString(`${cookie->String.split(".")->Array.at(0)->Option.getOr("")}.99.0`)
+  switch ahead {
+  | Some(p) =>
+    Console.log(`ahead: ${replica->Turso.waitFor(p, ~ms=50)->Result.isError}`)
+  | None => Console.log("ahead: no position")
+  }
+  switch replica->Query.run(Query.insert(Tenant.projects, {title: "bo"})) {
+  | Ok(_) => Console.log("replica wrote")
+  | Error(Sql.Database({code, message})) => {
+    let named = message->String.includes(`127.0.0.1:${port}`)
+    Console.log(`replica refused: ${code}, names the writer: ${named}`)
+  }
+  | Error(e) => Console.log(`replica: ${Sql.message(e)}`)
+  }
+  let mvcc = Turso.connect(`file:${dir}/wal.db`, ~mvcc=false, ~replication=role)
+  Console.log(mvcc->Result.isOk)
+  Sql.close(replica)
+  Sql.close(writer)
+  Ok()
+}

@@ -1,0 +1,8 @@
+writer: true, replica: true
+replica reads: template, ana
+replica at the writer's position: true
+roles: true, true, replicas: 1, connected: true, ready: true, true
+writer named: true
+ahead: true
+replica refused: SQLITE_READONLY, names the writer: true
+false

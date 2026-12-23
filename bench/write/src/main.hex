@@ -1,0 +1,121 @@
+// Write benchmark for bench/write.sh: workers that each run
+// write transactions on one file for a fixed time, through `Sqlite` and
+// through `Turso` in MVCC and in WAL mode, and as the writer of a
+// replication (`turso-writer`). Two tests: `insert`, a
+// transaction that inserts one row (no two touch the same row), and
+// `update`, one that reads a random row of 10,000 and writes it back
+// plus one, run again on a conflict (`~retries`).
+
+let next = (state: int): int => state * 48271 % 2147483647
+
+let one = (db: Sql.t<'d>, test: string, worker: int, state: int): int => {
+  let state = next(state)
+  let done = if test == "insert" {
+    db->Sql.transaction(tx => {
+      let _ = tx->Sql.execute("insert into log (worker, n) values (?, ?)", [Sql.Int(worker), Sql.Int(state)])?
+      Ok()
+    })
+  } else {
+    let id = 1 + state % 10000
+    db->Sql.transaction(tx => {
+      let rs = tx->Sql.execute("select n from world where id = ?", [Sql.Int(id)])?
+      let n = switch rs->Sql.get(0, "n") {
+      | Some(Sql.Int(n)) => n
+      | _ => 0
+      }
+      let _ = tx->Sql.execute("update world set n = ? where id = ?", [Sql.Int(n + 1), Sql.Int(id)])?
+      Ok()
+    }, ~retries=100)
+  }
+  switch done {
+  | Ok(Ok()) => state
+  | Ok(Error(e)) => panic(Sql.message(e))
+  | Error(e) => panic(Sql.message(e))
+  }
+}
+
+let worker = (db: Sql.t<'d>, test: string, seconds: int, w: int): int => {
+  let mut state = w * 997 + 1
+  for _ in 1 to 20 { state = one(db, test, w, state) }
+  let mut n = 0
+  let start = Time.now()
+  let limit = Duration.seconds(seconds)
+  while Time.since(start) < limit {
+    state = one(db, test, w, state)
+    n = n + 1
+  }
+  n
+}
+
+let run = (db: Sql.t<'d>, test: string, seconds: int, workers: int): result<int, Sql.sqlError> => {
+  db->Sql.executeMultiple("create table if not exists log (worker integer not null, n integer not null)")?
+  db->Sql.executeMultiple("create table if not exists world (id integer primary key, n integer not null)")?
+  let rows = db->Sql.execute("select count(*) as c from world", [])?
+  if rows->Sql.get(0, "c") == Some(Sql.Int(0)) {
+    let _ = db->Sql.transaction(tx => {
+      for id in 1 to 10000 {
+        let _ = tx->Sql.execute("insert into world values (?, 0)", [Sql.Int(id)])?
+      }
+      Ok()
+    })?
+  }
+  let total = Shared.make(0)
+  Task.scope(s => {
+    for w in 1 to workers {
+      s->Task.spawn(() => {
+        let n = worker(db, test, seconds, w)
+        let _ = total->Shared.update(t => t + n)
+      })
+    }
+  })
+  Ok(total->Shared.get)
+}
+
+let arg = (args: array<string>, i: int, name: string): string =>
+  switch args->Array.at(i) {
+  | Some(s) => s
+  | None =>
+    panic(
+      `usage: bench-db-hex-write <sqlite|turso|turso-wal> <insert|update> <seconds> <workers>; missing ${name}`,
+    )
+  }
+
+pub let main = (args: array<string>): result<unit, Error.t> => {
+  let engine = arg(args, 0, "engine")
+  let test = arg(args, 1, "test")
+  let seconds = switch arg(args, 2, "seconds")->Int.parse {
+  | Some(n) if n > 0 => n
+  | _ => panic("seconds must be a positive int")
+  }
+  let workers = switch arg(args, 3, "workers")->Int.parse {
+  | Some(n) if n > 0 => n
+  | _ => panic("workers must be a positive int")
+  }
+  let url = `file:${Env.get("DB_PATH")->Option.getOr("")}`
+  // The driver is chosen here, and `run` is compiled once for each.
+  let done = switch engine {
+  | "sqlite" => {
+    // WAL, as the file of bench/db/run.sh, and as Turso's other mode.
+    let db = Sqlite.connect(url)->Error.context("connecting")?
+    db->Sql.executeMultiple("pragma journal_mode = wal")->Error.context("wal")?
+    run(db, test, seconds, workers)
+  }
+  | "turso" => run(Turso.connect(url)->Error.context("connecting")?, test, seconds, workers)
+  // The writer of a replication with no replica: what capturing
+  // its log costs a commit.
+  | "turso-writer" => {
+    let role = Turso.Writer({listen: "127.0.0.1:0", token: "bench"})
+    let db = Turso.connect(url, ~replication=role)->Error.context("connecting")?
+    run(db, test, seconds, workers)
+  }
+  | _ =>
+    run(
+      Turso.connect(url, ~mvcc=false)->Error.context("connecting")?,
+      test,
+      seconds,
+      workers,
+    )
+  }
+  Console.log(done->Error.context("writing")?)
+  Ok()
+}

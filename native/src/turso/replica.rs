@@ -1,0 +1,694 @@
+//! The replica of a replicated Turso database: a program with
+//! a file of its own, which follows the writer's log and answers reads
+//! from that file.
+//!
+//! - **Its place.** Where the replica is in the writer's log (the
+//!   writer's id, a generation and an offset in it) is the row of the table
+//!   `hex_replication` in its own file, written in the transaction that
+//!   applies the frames up to there. So a replica stopped at any moment
+//!   goes on from where its rows are, with nothing lost or applied twice.
+//! - **A copy.** Inside `connect`, a replica with no place, or with one the
+//!   writer no longer has (another writer's, or past what it keeps), is
+//!   sent a copy of the writer's database, which replaces its file before
+//!   Turso opens it. Once it follows, a replica is never given a copy: one
+//!   that falls behind what the writer keeps stops, and says why.
+//! - **Applying.** Each message of frames is whole transactions, as many as
+//!   were waiting (up to a megabyte): it is decoded by
+//!   `turso_sync_engine` and applied as SQL through its replay session, on
+//!   a connection of the replica's own, in one transaction with the place.
+//! - **Reading and writing.** The program's connections are
+//!   `query_only`: Turso itself refuses a write, which is told as
+//!   `SQLITE_READONLY` naming the writer.
+//! - **The writer away.** A replica that loses its writer, or cannot reach
+//!   it at `connect` while it has a place, answers reads from what it has
+//!   and tries again, a little later each time, up to [`LONGEST`] apart.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use genawaiter::GeneratorState;
+use rustls::pki_types::ServerName;
+use rustls::ClientConfig;
+use turso_core::{LimboError, OpenFlags, IO};
+use turso_sync_engine::database_sync_operations::{
+    apply_logical_transactions_file_without_commit_excluding_client_txns_with_table_map_and_stats as apply_file,
+    decode_raw_mvcc_logical_log_to_file,
+};
+use turso_sync_engine::database_tape::{DatabaseReplaySessionOpts, DatabaseTape, DatabaseTapeOpts};
+use turso_sync_engine::server_proto::{
+    MvccLogicalLogMetadataProto, MvccLogicalLogRangeProto, PullUpdatesApplyMode,
+    PullUpdatesProtocol, PullUpdatesRespProtoBody, PullUpdatesStreamKind,
+};
+use turso_sync_engine::types::{Coro, DatabaseTapeOperation};
+
+use super::replication::{
+    greet, greeted, hex, proof, proves, receive, send, settled, Message, Stream, HEADER,
+};
+
+/// Where a replica is: the writer's id, a generation of its log, and an
+/// offset in it.
+pub(crate) type Place = ([u8; 16], u64, u64);
+
+/// The table of a replica's place, in its own file.
+pub(crate) const PLACE_TABLE: &str = "hex_replication";
+
+/// How long a replica waits at most between two tries to reach its writer.
+const LONGEST: Duration = Duration::from_secs(5);
+/// The first wait, doubled at each try that fails.
+const SHORTEST: Duration = Duration::from_millis(100);
+/// How long a writer may be silent before the replica takes it for gone:
+/// an idle writer says where it is every second ([`super::replication::BEAT`]).
+/// A replica suspended with its machine wakes with a connection that may
+/// be dead or stalled; it is given up this soon.
+pub(crate) const SILENT: Duration = Duration::from_secs(3);
+/// How long `waitFor` lets a writer be silent before it asks for a new
+/// connection at once, not waiting for [`SILENT`].
+const QUIET: Duration = Duration::from_secs(2);
+/// How long `connect` keeps trying to reach the writer of a replica with
+/// no copy yet, before it gives up: a writer may be starting, or waking.
+pub(crate) const FIRST_REACH: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(30)
+};
+
+/// The client side of a replica's connection, when it is TLS.
+pub(crate) struct Trust {
+    pub(crate) config: Arc<ClientConfig>,
+    pub(crate) name: ServerName<'static>,
+}
+
+/// A replica, as `connect` opened it, and its thread that follows.
+pub(crate) struct Follow {
+    /// The address of the writer, as given.
+    pub(crate) writer: String,
+    token: String,
+    tls: Option<Trust>,
+    pub(crate) state: Mutex<FollowState>,
+    /// Told when the replica applies frames, hears from the writer, or
+    /// stops.
+    pub(crate) changed: Condvar,
+    pub(crate) stopped: AtomicBool,
+    /// Set by `waitFor` for a replica that is away: try now, not after the
+    /// wait.
+    retry: AtomicBool,
+    /// When `waitFor` last nudged: at most every half second.
+    nudged: Mutex<Option<Instant>>,
+    /// The connection to the writer, to end it when the database closes.
+    socket: Mutex<Option<TcpStream>>,
+    /// The names of the writer's tables by their ids, as its frames give
+    /// them.
+    tables: Mutex<BTreeMap<u64, String>>,
+}
+
+pub(crate) struct FollowState {
+    pub(crate) at: Option<Place>,
+    pub(crate) connected: bool,
+    /// Where the writer last said it was, and when: the replica had been
+    /// sent its whole log up to there.
+    pub(crate) writer_at: Option<(u64, u64)>,
+    pub(crate) heard: Option<Instant>,
+    /// Connected, and told by the writer that it has been sent everything:
+    /// the replica is as far as its writer. False again as soon as
+    /// the connection is lost.
+    pub(crate) ready: bool,
+    /// Why the replica stopped following, when it did.
+    pub(crate) stopped_because: Option<String>,
+}
+
+impl Follow {
+    pub(crate) fn new(writer: String, token: String, tls: Option<Trust>) -> Follow {
+        Follow {
+            writer,
+            token,
+            tls,
+            state: Mutex::new(FollowState {
+                at: None,
+                connected: false,
+                writer_at: None,
+                heard: None,
+                ready: false,
+                stopped_because: None,
+            }),
+            changed: Condvar::new(),
+            stopped: AtomicBool::new(false),
+            retry: AtomicBool::new(false),
+            nudged: Mutex::new(None),
+            socket: Mutex::new(None),
+            tables: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub(crate) fn state(&self) -> std::sync::MutexGuard<'_, FollowState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn token_is_empty(&self) -> bool {
+        self.token.is_empty()
+    }
+
+    /// The replica reached its writer inside `connect`.
+    pub(crate) fn mark_connected(&self) {
+        self.heard(None);
+    }
+
+    /// The first message inside `connect` said the replica has it all.
+    pub(crate) fn heard_at(&self, writer_at: (u64, u64)) {
+        self.heard(Some(writer_at));
+    }
+
+    /// How far the replica is: its place, or where the writer said it had
+    /// been sent everything, when that is further.
+    pub(crate) fn position(&self) -> Option<Place> {
+        let state = self.state();
+        let (writer, generation, offset) = state.at?;
+        let mut at = (generation, settled(offset));
+        if let Some(sent) = state.writer_at {
+            at = at.max(sent);
+        }
+        Some((writer, at.0, at.1))
+    }
+
+    /// The message of a write refused on this replica.
+    pub(crate) fn refused_write(&self) -> String {
+        format!(
+            "this database is a replica: writes go to its writer, at {}",
+            self.writer
+        )
+    }
+
+    /// Connects to the writer, proves the token and says where the replica
+    /// is: the connection, and the writer's id.
+    pub(crate) fn reach(&self, at: Option<Place>) -> io::Result<(Box<dyn Stream>, [u8; 16])> {
+        let addresses: Vec<_> = self.writer.to_socket_addrs()?.collect();
+        let mut last = io::Error::new(io::ErrorKind::NotFound, "the address names no host");
+        let mut tcp = None;
+        for address in addresses {
+            match TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
+                Ok(stream) => {
+                    tcp = Some(stream);
+                    break;
+                }
+                Err(e) => last = e,
+            }
+        }
+        let tcp = tcp.ok_or(last)?;
+        tcp.set_nodelay(true)?;
+        tcp.set_read_timeout(Some(SILENT))?;
+        tcp.set_write_timeout(Some(Duration::from_secs(30)))?;
+        *self.socket.lock().unwrap_or_else(|e| e.into_inner()) = Some(tcp.try_clone()?);
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "closed"));
+        }
+        let mut stream: Box<dyn Stream> = match &self.tls {
+            Some(trust) => {
+                let connection =
+                    rustls::ClientConnection::new(trust.config.clone(), trust.name.clone())
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                Box::new(rustls::StreamOwned::new(connection, tcp))
+            }
+            None => Box::new(tcp),
+        };
+        let theirs = greeted(&mut stream)?;
+        let ours = greet(&mut stream)?;
+        send(
+            &mut stream,
+            &Message::Proof(proof(&self.token, "replica", &theirs, &ours)),
+        )?;
+        match receive(&mut stream)? {
+            Message::Accepted { proof, writer } => {
+                if !proves(&self.token, "writer", &theirs, &ours, &proof) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "the writer did not prove the token",
+                    ));
+                }
+                send(&mut stream, &Message::From(at))?;
+                Ok((stream, writer))
+            }
+            Message::Refused(why) => Err(io::Error::new(io::ErrorKind::PermissionDenied, why)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the writer answered the proof with {other:?}"),
+            )),
+        }
+    }
+
+    /// Ends the connection to the writer and the thread that follows.
+    pub(crate) fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Some(socket) = self.socket.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+        self.changed.notify_all();
+    }
+
+    /// Called by `waitFor` while the replica is behind: a connection the
+    /// writer has been silent on for [`QUIET`] is ended, and a replica that
+    /// is away tries again now. A replica woken from a suspended machine
+    /// gets on in a moment, not when its old connection times out.
+    pub(crate) fn nudge(&self) {
+        let state = self.state();
+        let quiet = state.heard.is_none_or(|t| t.elapsed() >= QUIET);
+        let connected = state.connected;
+        drop(state);
+        if !quiet {
+            return;
+        }
+        {
+            let mut nudged = self.nudged.lock().unwrap_or_else(|e| e.into_inner());
+            if nudged.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
+                return;
+            }
+            *nudged = Some(Instant::now());
+        }
+        if connected {
+            if let Some(socket) = self
+                .socket
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        } else {
+            self.retry.store(true, Ordering::SeqCst);
+            self.changed.notify_all();
+        }
+    }
+
+    /// Whether the replica is ready now: told it has everything, on a
+    /// connection the writer spoke on within [`SILENT`]. A replica woken
+    /// from a suspended machine has its old state, connection and all; the
+    /// time since it heard its writer says it is not ready.
+    pub(crate) fn ready(state: &FollowState) -> bool {
+        state.ready && state.heard.is_some_and(|t| t.elapsed() < SILENT)
+    }
+
+    /// Waits until the replica is ready, or `until`: whether it is.
+    pub(crate) fn wait_ready(&self, until: Instant) -> bool {
+        let mut state = self.state();
+        while !state.ready && state.stopped_because.is_none() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        state.ready
+    }
+
+    /// The connection is lost: not connected, not ready.
+    fn lost(&self) {
+        let mut state = self.state();
+        state.connected = false;
+        state.ready = false;
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// Notes what the writer said of where it is.
+    fn heard(&self, writer_at: Option<(u64, u64)>) {
+        let mut state = self.state();
+        state.connected = true;
+        state.heard = Some(Instant::now());
+        if writer_at.is_some() {
+            state.writer_at = writer_at;
+            state.ready = true;
+        }
+        drop(state);
+        self.changed.notify_all();
+    }
+}
+
+/// Whether `connect` keeps trying after this error: the writer is not
+/// there yet (refused, unreachable, timed out, its name not known yet), as
+/// opposed to a writer that answered wrongly (a token or certificate).
+pub(crate) fn not_there_yet(e: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        e.kind(),
+        ConnectionRefused
+            | ConnectionReset
+            | ConnectionAborted
+            | NotConnected
+            | TimedOut
+            | WouldBlock
+            | HostUnreachable
+            | NetworkUnreachable
+            | NetworkDown
+            | AddrNotAvailable
+            | UnexpectedEof
+            | NotFound
+            | Interrupted
+    ) || e.raw_os_error().is_some()
+        && !matches!(e.kind(), PermissionDenied | InvalidData | InvalidInput)
+}
+
+/// Runs a coroutine of `turso_sync_engine`: its io is stepped each time it
+/// yields, as the crate's own tests do.
+pub(crate) fn drive<T>(
+    io: &Arc<dyn IO>,
+    work: impl AsyncFnOnce(&Coro<()>) -> turso_sync_engine::Result<T>,
+) -> turso_sync_engine::Result<T> {
+    let mut generator = genawaiter::sync::Gen::new(|co| async move {
+        let coro: Coro<()> = co.into();
+        work(&coro).await
+    });
+    loop {
+        match generator.resume_with(Ok(())) {
+            GeneratorState::Yielded(_) => io.step()?,
+            GeneratorState::Complete(result) => return result,
+        }
+    }
+}
+
+/// The SQL that writes the replica's place.
+fn place_sql(at: Place) -> String {
+    let (writer, generation, offset) = at;
+    format!(
+        "INSERT OR REPLACE INTO {PLACE_TABLE} (id, writer, generation, at) \
+         VALUES (1, x'{}', {generation}, {offset})",
+        hex(&writer)
+    )
+}
+
+/// Makes the table of the place, and writes `at` there.
+pub(crate) fn save_place(
+    database: &Arc<turso_core::Database>,
+    at: Place,
+) -> Result<(), LimboError> {
+    let connection = database.connect()?;
+    connection.set_busy_timeout(Duration::from_secs(30));
+    connection.execute(format!(
+        "CREATE TABLE IF NOT EXISTS {PLACE_TABLE} \
+         (id INTEGER PRIMARY KEY, writer BLOB NOT NULL, generation INTEGER NOT NULL, \
+         at INTEGER NOT NULL)"
+    ))?;
+    connection.execute(place_sql(at))
+}
+
+/// The place written in the file at `path`, if any.
+pub(crate) fn read_place(
+    database: &Arc<turso_core::Database>,
+) -> Result<Option<Place>, LimboError> {
+    let connection = database.connect()?;
+    let sql = format!("SELECT writer, generation, at FROM {PLACE_TABLE} WHERE id = 1");
+    let mut statement = match connection.prepare(&sql) {
+        Ok(statement) => statement,
+        Err(LimboError::ParseError(m)) if m.contains("no such table") => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut place = None;
+    let mut waits = 0;
+    while super::next(&mut statement, &mut waits)? {
+        let Some(row) = statement.row() else { continue };
+        let values: Vec<_> = row.get_values().cloned().collect();
+        if let [turso_core::Value::Blob(writer), turso_core::Value::Numeric(g), turso_core::Value::Numeric(o)] =
+            values.as_slice()
+        {
+            let number = |n: &turso_core::Numeric| match n {
+                turso_core::Numeric::Integer(n) => u64::try_from(*n).ok(),
+                _ => None,
+            };
+            if let (Ok(writer), Some(g), Some(o)) = (
+                <[u8; 16]>::try_from(writer.as_slice()),
+                number(g),
+                number(o),
+            ) {
+                place = Some((writer, g, o));
+            }
+        }
+    }
+    Ok(place)
+}
+
+/// Takes a copy the writer sends after `Copy`, into the files of `path`:
+/// `app.db` and `app.db-wal` are replaced, and the log of the file there
+/// before is removed. No database is open on them meanwhile.
+pub(crate) fn take_copy(
+    stream: &mut Box<dyn Stream>,
+    path: &Path,
+    database: u64,
+    wal: u64,
+) -> io::Result<()> {
+    let name = |end: &str| {
+        let mut p = path.as_os_str().to_owned();
+        p.push(end);
+        PathBuf::from(p)
+    };
+    for (len, file) in [(database, name(".copy")), (wal, name("-wal.copy"))] {
+        let mut out = fs::File::create(&file)?;
+        let mut got = 0u64;
+        while got < len {
+            let Message::Piece(piece) = receive(stream)? else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the writer's copy was cut short",
+                ));
+            };
+            got += piece.len() as u64;
+            io::Write::write_all(&mut out, &piece)?;
+        }
+        out.sync_all()?;
+    }
+    for end in ["-log", "-wal", ""] {
+        match fs::remove_file(name(end)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    fs::rename(name("-wal.copy"), name("-wal"))?;
+    fs::rename(name(".copy"), path)
+}
+
+/// Whether frames from `(generation, start)` go on from `at`.
+fn continues(at: Option<Place>, generation: u64, start: u64) -> bool {
+    match at {
+        Some((_, g, o)) if g == generation => start == if o <= HEADER { 0 } else { o },
+        Some((_, g, _)) => generation > g && start == 0,
+        None => false,
+    }
+}
+
+/// Applies the frames of a message, with the place after them, in one
+/// transaction of the replica's.
+pub(crate) fn apply(
+    follow: &Follow,
+    database: &Arc<turso_core::Database>,
+    generation: u64,
+    start: u64,
+    seed: Option<u32>,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let at = follow.state().at;
+    let Some((writer, _, _)) = at else {
+        return Err("frames came before the replica had a place".into());
+    };
+    if !continues(at, generation, start) {
+        return Err(format!(
+            "frames from {generation}:{start} do not go on from {:?}",
+            at.map(|a| (a.1, a.2))
+        ));
+    }
+    let after = (writer, generation, start + bytes.len() as u64);
+    let header = PullUpdatesRespProtoBody {
+        server_revision: String::new(),
+        db_size: 0,
+        raw_encoding: None,
+        zstd_encoding: None,
+        stream_kind: PullUpdatesStreamKind::MvccLogicalLog as i32,
+        apply_mode: PullUpdatesApplyMode::Incremental as i32,
+        mvcc_log: Some(MvccLogicalLogMetadataProto {
+            format: "lml3".into(),
+            checkpoint_transition: false,
+            ranges: vec![MvccLogicalLogRangeProto {
+                generation,
+                start_offset: start,
+                end_offset: after.2,
+                starts_with_header: start == 0,
+                crc_seed: seed.map(|s| s.to_le_bytes().to_vec()),
+            }],
+        }),
+        protocol: PullUpdatesProtocol::MvccLogical as i32,
+    };
+    let io = database.io.clone();
+    // The transactions, decoded, in memory: the file is cut each time.
+    let txns = turso_core::MemoryIO::new()
+        .open_file("txns", OpenFlags::Create, false)
+        .map_err(|e| e.to_string())?;
+    let tape = DatabaseTape::new_with_opts(
+        database.clone(),
+        DatabaseTapeOpts {
+            cdc_table: None,
+            cdc_mode: Some("off".into()),
+            disable_auto_checkpoint: false,
+        },
+    );
+    let mut tables = follow.tables.lock().unwrap_or_else(|e| e.into_inner());
+    let started = Instant::now();
+    loop {
+        let mut session = None;
+        let applied = drive(&io, async |coro| {
+            decode_raw_mvcc_logical_log_to_file(coro, &txns, bytes, &header).await?;
+            let opts = DatabaseReplaySessionOpts {
+                use_implicit_rowid: true,
+            };
+            let mut replay = tape.start_replay_session(coro, opts).await?;
+            session = Some(replay.conn());
+            // Transactions of a client of this id are left out; the
+            // writer's have none, and an empty id would leave them all out.
+            apply_file(coro, &mut replay, &txns, "hex: no client", &mut tables).await?;
+            replay.conn().execute(place_sql(after))?;
+            replay.replay(coro, DatabaseTapeOperation::Commit).await
+        });
+        match applied {
+            Ok(()) => break,
+            Err(e) => {
+                if let Some(connection) = session {
+                    let _ = connection.execute("ROLLBACK");
+                }
+                let text = e.to_string();
+                // Another transaction of the file's, such as a checkpoint:
+                // tried again, as `busy_timeout` would.
+                let busy = text.contains("busy") || text.contains("Busy");
+                if !busy || started.elapsed() > Duration::from_secs(30) {
+                    return Err(format!("applying {generation}:{start}: {text}"));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    follow.state().at = Some(after);
+    follow.changed.notify_all();
+    Ok(())
+}
+
+/// Follows the writer on a thread of its own until the database closes:
+/// `stream` is the connection `connect` made, if it reached the writer.
+pub(crate) fn follow(
+    follow: Arc<Follow>,
+    database: Arc<turso_core::Database>,
+    stream: Option<Box<dyn Stream>>,
+) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("hex-turso-follow".into())
+        .spawn(move || run(&follow, &database, stream))?;
+    Ok(())
+}
+
+fn run(follow: &Follow, database: &Arc<turso_core::Database>, mut stream: Option<Box<dyn Stream>>) {
+    let mut wait = SHORTEST;
+    loop {
+        if follow.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(connection) = stream.as_mut() else {
+            // Away: tried again, a little later each time.
+            {
+                let state = follow.state();
+                let _ = follow.changed.wait_timeout_while(state, wait, |_| {
+                    !follow.stopped.load(Ordering::SeqCst) && !follow.retry.load(Ordering::SeqCst)
+                });
+            }
+            follow.retry.store(false, Ordering::SeqCst);
+            if follow.stopped.load(Ordering::SeqCst) {
+                return;
+            }
+            let at = follow.state().at;
+            match follow.reach(at) {
+                Ok((reached, writer)) => {
+                    if at.is_some_and(|(w, _, _)| w != writer) {
+                        stop_following(
+                            follow,
+                            format!(
+                                "the writer at {} is another writer than the one this replica \
+                                 follows; the replica takes a copy of it when it starts again",
+                                follow.writer
+                            ),
+                        );
+                        return;
+                    }
+                    stream = Some(reached);
+                    wait = SHORTEST;
+                    follow.heard(None);
+                }
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    stop_following(follow, e.to_string());
+                    return;
+                }
+                Err(_) => wait = (wait * 2).min(LONGEST),
+            }
+            continue;
+        };
+        match receive(connection) {
+            Ok(Message::Frames {
+                generation,
+                start,
+                seed,
+                bytes,
+            }) => match apply(follow, database, generation, start, seed, &bytes) {
+                Ok(()) => follow.heard(None),
+                Err(e) => {
+                    if !follow.stopped.load(Ordering::SeqCst) {
+                        eprintln!("hex: the replica of {} cannot apply: {e}", follow.writer);
+                    }
+                    stream = None;
+                    follow.lost();
+                }
+            },
+            Ok(Message::At { generation, offset }) => {
+                follow.heard(Some((generation, settled(offset))))
+            }
+            Ok(Message::Refused(why)) => {
+                stop_following(follow, why);
+                return;
+            }
+            // Once it follows, a replica takes no copy.
+            Ok(Message::Copy { .. }) => {
+                stop_following(
+                    follow,
+                    "the writer no longer keeps this replica's place in its log; \
+                     the replica takes a new copy when it starts again"
+                        .into(),
+                );
+                return;
+            }
+            Ok(_) | Err(_) => {
+                stream = None;
+                follow.lost();
+            }
+        }
+    }
+}
+
+fn stop_following(follow: &Follow, why: String) {
+    if !follow.stopped.load(Ordering::SeqCst) {
+        eprintln!(
+            "hex: the replica of {} stopped following: {why}",
+            follow.writer
+        );
+    }
+    let mut state = follow.state();
+    state.connected = false;
+    state.ready = false;
+    state.stopped_because = Some(why);
+    drop(state);
+    follow.changed.notify_all();
+}
+
+#[cfg(test)]
+mod follows;
+
+#[cfg(test)]
+mod fails;

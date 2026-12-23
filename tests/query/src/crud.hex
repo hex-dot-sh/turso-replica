@@ -1,0 +1,177 @@
+// The same rows written and read on any database:
+// `Query.insert`, `update` and `delete`, run by `Query.all`, `first` and
+// `run`, inside `Sql.transaction` too, with every way a column is filled
+// in, a `Date.t`, `@references` with `Cascade` and `SetNull`, and the
+// errors a database gives. `crud` prints the same lines on SQLite
+// (`e2e.rs`) and on PostgreSQL (`package.rs`, through
+// `scripts/postgres.sh`), where one program runs it on both.
+
+type status = Active | Deleted
+
+@deriving(Query.Table)
+@name("users")
+type user = {
+  @primary @uuid id: string,
+  @unique email: string,
+  @maxLength(12) name?: string,
+  @default(Active) status: status,
+  @defaultNow joined: Date.t,
+}
+
+@deriving(Query.Table)
+@name("posts")
+type post = {
+  @primary @autoIncrement id: int,
+  @references(user) @onDelete(Cascade) author: string,
+  title: string,
+  @default(0) likes: int,
+  score: float,
+  draft: bool,
+  @references(user) @onDelete(SetNull) editor?: string,
+  seenAt?: Date.t,
+}
+
+// The tables as the derive writes them, with
+// what an earlier run left dropped.
+let postgresTables = [
+  "drop table if exists \"posts\";\n",
+  "drop table if exists \"users\";\n",
+  "create table \"users\" (\n",
+  "  \"id\" uuid not null primary key default gen_random_uuid(),\n",
+  "  \"email\" text collate \"C\" not null unique,\n",
+  "  \"name\" varchar(12) collate \"C\",\n",
+  "  \"status\" text collate \"C\" not null default 'Active' check (\"status\" in ('Active', 'Deleted')),\n",
+  "  \"joined\" timestamptz not null default now()\n",
+  ");\n",
+  "create table \"posts\" (\n",
+  "  \"id\" bigint not null primary key generated always as identity,\n",
+  "  \"author\" uuid not null references \"users\" (\"id\") on delete cascade,\n",
+  "  \"title\" text collate \"C\" not null,\n",
+  "  \"likes\" bigint not null default 0,\n",
+  "  \"score\" double precision not null,\n",
+  "  \"draft\" boolean not null,\n",
+  "  \"editor\" uuid references \"users\" (\"id\") on delete set null,\n",
+  "  \"seen_at\" timestamptz\n",
+  ");",
+]->Array.join("")
+
+let sqliteTables = [
+  "drop table if exists \"posts\";\n",
+  "drop table if exists \"users\";\n",
+  "create table \"users\" (\n",
+  "  \"id\" text not null primary key default (lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-' || substr('89ab', 1 + (abs(random()) % 4), 1) || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6)))),\n",
+  "  \"email\" text not null unique,\n",
+  "  \"name\" text check (length(\"name\") <= 12),\n",
+  "  \"status\" text not null default 'Active' check (\"status\" in ('Active', 'Deleted')),\n",
+  "  \"joined\" text not null default (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))\n",
+  ");\n",
+  "create table \"posts\" (\n",
+  "  \"id\" integer not null primary key,\n",
+  "  \"author\" text not null references \"users\" (\"id\") on delete cascade,\n",
+  "  \"title\" text not null,\n",
+  "  \"likes\" integer not null default 0,\n",
+  "  \"score\" real not null,\n",
+  "  \"draft\" integer not null,\n",
+  "  \"editor\" text references \"users\" (\"id\") on delete set null,\n",
+  "  \"seen_at\" text\n",
+  ");",
+]->Array.join("")
+
+let missing = (what: string): Sql.sqlError => Sql.Decode(`no ${what}`)
+
+// What a run of `Query.insert` gave back: the one row.
+let one = (row: option<'a>, what: string): result<'a, Sql.sqlError> =>
+  switch row {
+  | Some(r) => Ok(r)
+  | None => Error(missing(what))
+  }
+
+let failed = (r: result<'a, Sql.sqlError>): bool =>
+  switch r {
+  | Ok(_) => false
+  | Error(Sql.Database(_)) => true
+  | Error(_) => false
+  }
+
+pub let crud = (db: Sql.t<'d>): result<array<string>, Sql.sqlError> => {
+  let mut out = []
+  let tables = if db.dialect == "postgres" { postgresTables } else { sqliteTables }
+  Sql.executeMultiple(db, tables)?
+
+  // What the database fills in: a UUID, a default and the time now.
+  let ana = db->Query.first(Query.insert(users, {email: "ana@example.com", name: "Ana"}))?
+  let ana = one(ana, "ana")?
+  let age = Date.now() - Date.getTime(ana.joined)
+  let fresh = age > -60000 && age < 60000
+  out->Array.push(`ana: ${ana.name} ${ana.status} ${String.length(ana.id)} ${fresh}`)
+
+  // Given instead, as a row of the insert type from a value.
+  let row: userInsert = {
+    email: "bo@example.com",
+    status: Deleted,
+    joined: Date.fromTime(1700000000123),
+  }
+  let bo = one(db->Query.first(users->Query.insert(row))?, "bo")?
+  out->Array.push(`bo: ${bo.name} ${bo.status} ${Date.toISOString(bo.joined)}`)
+
+  // Numbered by the database.
+  let seen = Date.fromTime(1710000000456)
+  let first = Query.insert(
+    posts,
+    {author: ana.id, title: "Hi", score: 1.5, draft: false, editor: bo.id, seenAt: seen},
+  )
+  let p1 = one(db->Query.first(first)?, "p1")?
+  let p2 = one(db->Query.first(Query.insert(posts, {author: bo.id, title: "Yo", likes: 7, score: 0.0, draft: true}))?, "p2")?
+  let added = db->Query.run(Query.insert(posts, {author: ana.id, title: "Hm", score: -2.25, draft: false}))?
+  out->Array.push(`posts: ${p1.id} ${p2.id} ${added} ${p1.likes} ${p2.likes}`)
+  out->Array.push(`seen: ${p1.seenAt->Option.map(Date.toISOString)} ${p2.seenAt->Option.map(Date.toISOString)}`)
+
+  // What the database refuses: the same email, and an author that is not there.
+  let again = db->Query.run(Query.insert(users, {email: "ana@example.com"}))
+  let nobody = "00000000-0000-4000-8000-000000000000"
+  let orphan = db->Query.run(Query.insert(posts, {author: nobody, title: "?", score: 0.0, draft: false}))
+  out->Array.push(`refused: ${failed(again)} ${failed(orphan)}`)
+
+  // Updates, with `...`, a value from outside and the old values.
+  let renamed = db->Query.all(
+    users->Query.filter(u => u.id == ana.id)->Query.update(u => {...u, name: "Anna"}),
+  )?
+  out->Array.push(`renamed: ${renamed->Array.map(u => u.name)}`)
+  let liked = db->Query.run(
+    posts->Query.filter(p => p.likes < 10)->Query.update(p => {...p, likes: p.likes + 1, draft: !p.draft}),
+  )?
+  let cleared = db->Query.all(
+    posts->Query.filter(p => p.seenAt != None)->Query.update(p => {...p, seenAt: ?None, score: p.score * 2.0}),
+  )?
+  out->Array.push(`updated: ${liked} ${cleared->Array.map(p => (p.id, p.seenAt, p.score))}`)
+
+  // A transaction rolled back by an `Error`, and one committed.
+  let undone = Sql.transaction(db, tx => {
+    let n = tx->Query.run(posts->Query.delete)?
+    if n > 0 {
+      Error(Sql.Decode(`deleted ${n}, then changed my mind`))
+    } else {
+      Ok(n)
+    }
+  })
+  let kept = Sql.transaction(db, tx => {
+    let p = tx->Query.first(Query.insert(posts, {author: bo.id, title: "Tx", score: 0.5, draft: false}))?
+    Ok(p->Option.map(p => p.title))
+  })
+  let count = db->Query.first(posts->Query.count)?
+  out->Array.push(`transactions: ${undone} ${kept} ${count}`)
+
+  // Deleting a user deletes their posts and clears what they edited.
+  let gone = db->Query.all(users->Query.filter(u => u.status == Deleted)->Query.delete)?
+  let left = db->Query.all(posts->Query.sortBy(p => p.id, Query.Asc)->Query.map(p => (p.id, p.title, p.editor)))?
+  out->Array.push(`deleted: ${gone->Array.map(u => u.email)} ${left}`)
+
+  // Reading: a `Date.t` from outside, `exists`, and `run` on a select.
+  let since = Date.fromTime(1700000000000)
+  let recent = db->Query.all(users->Query.filter(u => u.joined > since)->Query.map(u => u.email))?
+  let anyBo = db->Query.first(users->Query.filter(u => u.email == "bo@example.com")->Query.exists)?
+  let read = db->Query.run(users)?
+  let none = db->Query.run(posts->Query.filter(p => p.likes > 100)->Query.delete)?
+  out->Array.push(`read: ${recent} ${anyBo} ${read} ${none}`)
+  Ok(out)
+}

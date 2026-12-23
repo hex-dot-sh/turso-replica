@@ -1,0 +1,395 @@
+// Turso as a `Sql.t`, over the crate in `native/`. Each call into it runs off
+// the scheduler; here the values are turned into `Sql`'s, as `Sqlite` does.
+
+/***
+Turso, SQLite written again in Rust, for transactions that write at the same
+time. It is experimental, as Turso is in beta. `connect` gives a `Sql.t`, as
+`Sqlite.connect` does.
+
+## Examples
+
+```hex
+Turso.connect("sqlite::memory:")->Result.isOk == true
+```
+*/
+
+/**
+A Turso database: `Sql` and `Query` take it as any `Sql.t<'d>`. Its SQL is SQLite's, so it has the type of a SQLite database, and its schemas are written with `Sqlite.schema`.
+*/
+pub type t = Sqlite.t
+
+let toNative = (v: Sql.value): Native.value =>
+  switch v {
+  | Sql.Null => Native.Null
+  | Sql.Int(n) => Native.Int(I64.fromInt(n))
+  | Sql.Float(f) => Native.Float(f)
+  | Sql.Text(s) => Native.Text(s)
+  | Sql.Blob(b) => Native.Blob(b)
+  | Sql.Bool(b) => Native.Int(if b { 1i64 } else { 0i64 })
+  }
+
+let fromNative = (v: Native.value): Sql.value =>
+  switch v {
+  | Native.Null => Sql.Null
+  | Native.Int(n) => Sql.Int(I64.toInt(n))
+  | Native.Float(f) => Sql.Float(f)
+  | Native.Text(s) => Sql.Text(s)
+  | Native.Blob(b) => Sql.Blob(b)
+  }
+
+// A failure with no code is one of reaching the database.
+let failed = (f: Native.failure): Sql.sqlError =>
+  if f.code == "" {
+    Sql.Connection(f.message)
+  } else {
+    Sql.Database({code: f.code, message: f.message})
+  }
+
+let answered = (
+  found: result<Native.answer, Native.failure>,
+): result<Sql.resultSet, Sql.sqlError> =>
+  switch found {
+  | Ok(a) =>
+    Ok(
+      {
+        columns: a.columns,
+        rows: a.rows->Array.map(row => row->Array.map(fromNative)),
+        rowsAffected: I64.toInt(a.changed),
+        lastInsertRowid: a.inserted->Option.map(I64.toInt),
+      },
+    )
+  | Error(f) => Error(failed(f))
+  }
+
+let done = (r: result<i64, Native.failure>): result<unit, Sql.sqlError> =>
+  switch r {
+  | Ok(_) => Ok()
+  | Error(f) => Error(failed(f))
+  }
+
+let args = (values: array<Sql.value>): array<Native.value> =>
+  values->Array.map(toNative)
+
+let names = (named: array<(string, Sql.value)>): array<string> =>
+  named->Array.map(((name, _)) => name)
+
+let values = (named: array<(string, Sql.value)>): array<Native.value> =>
+  named->Array.map(((_, v)) => toNative(v))
+
+// The database of one transaction's connection.
+let inTransaction = (tx: Native.transaction): t => {
+  dialect: "sqlite",
+  execute: (sql, given, named) =>
+    answered(
+      Native.tursoTxExecute(tx, sql, args(given), names(named), values(named)),
+    ),
+  executeMultiple: sql => done(Native.tursoTxExecuteMultiple(tx, sql)),
+  begin: () =>
+    Error(
+      Sql.Database(
+        {
+          code: "SQLITE_ERROR",
+          message: "cannot start a transaction within a transaction",
+        },
+      ),
+    ),
+  close: () => (),
+}
+
+// A transaction `begin` or `beginMigration` started, and how to end it. A
+// conflict ends it in the engine; `finish` then gives the conflict, even
+// for a rollback, so `Sql.transaction` sees it.
+let begun = (
+  started: result<Native.transaction, Native.failure>,
+): result<(t, bool => result<unit, Sql.sqlError>), Sql.sqlError> =>
+  switch started {
+  | Ok(tx) => {
+    let finish = (commit: bool): result<unit, Sql.sqlError> =>
+      done(Native.tursoFinish(tx, if commit { 1i64 } else { 0i64 }))
+    Ok((inTransaction(tx), finish))
+  }
+  | Error(f) => Error(failed(f))
+  }
+
+let database = (db: Native.database, replica: bool): t => {
+  dialect: "sqlite",
+  execute: (sql, given, named) =>
+    answered(Native.tursoExecute(db, sql, args(given), names(named), values(named))),
+  executeMultiple: sql => done(Native.tursoExecuteMultiple(db, sql)),
+  begin: () => begun(Native.tursoBegin(db)),
+  // `BEGIN IMMEDIATE`, with foreign keys off on the transaction's
+  // connection and checked before it commits, as `Sqlite`'s.
+  beginMigration: () => begun(Native.tursoBeginMigration(db)),
+  migrated: ?(
+    if replica {
+      Some((key, names) => done(Native.tursoWaitMigrations(db, key, names)))
+    } else {
+      None
+    }
+  ),
+  close: () => {
+    let _ = Native.tursoClose(db)
+  },
+}
+
+/** A certificate, followed by those that complete its chain, and its private key, as PEM texts. */
+pub type identity = {cert: string, key: string}
+
+/**
+The writer of a replicated database, as `~replication=Turso.Writer({listen, token})` names it: it listens at `listen` (`"0.0.0.0:7000"`) for the replicas, which prove `token`, a secret both sides are given, without sending it. With `tls` the connection is TLS, with that certificate and key; without it the rows cross the network as they are, which is for a private network. It keeps `keep` bytes of the log it has sent beside the file, 64 MB unless given, for replicas that come back.
+*/
+pub type writer = {
+  listen: string,
+  token: string,
+  tls?: identity,
+  keep?: int,
+}
+
+/**
+How a replica checks the writer's certificate when its connection is TLS: against the PEM authorities of `ca`, or the system's, for `servername`, or the writer's host when it is not given, as `Tls.connect` does.
+*/
+pub type trust = {ca?: string, servername?: string}
+
+/**
+A replica of a replicated database, as `~replication=Turso.Replica({writer, token})` names it: it follows the writer at `writer` (`"10.0.0.1:7000"`), proving `token`. With `tls` the connection is TLS, the writer's certificate checked as `trust` says.
+*/
+pub type replica = {writer: string, token: string, tls?: trust}
+
+/** The role of a database in a replication. */
+pub type replication = Writer(writer) | Replica(replica)
+
+/** 64 MB, the log a writer keeps unless `keep` says otherwise. */
+let kept = 67108864
+
+/**
+`connect(url, ~mvcc=true)` opens the Turso database at `url`, creating its file; the URLs are `Sqlite`'s: `sqlite:app.db`, `file:app.db`, `file:///var/data/app.db`, or `sqlite::memory:` for one in memory, which all its connections share. Turso is SQLite written again in Rust, and in beta, so this module is experimental.
+
+With `mvcc` (the default) transactions write at once (`BEGIN CONCURRENT`): two that change the same row conflict, and the one that finds it fails with `Sql.Database` of code `SQLITE_BUSY_SNAPSHOT`, which `Sql.isConflict` tells and `Sql.transaction(~retries)` runs again. A statement outside a transaction waits for the others. The file keeps the mode, and in MVCC mode the `sqlite3` tool cannot read it. With `~mvcc=false` the file is in WAL mode, as SQLite's: one transaction writes at a time and the others wait, and `sqlite3` reads it. Opening a file in the other mode changes it, keeping its rows.
+
+One program at a time opens a file: another, or `hex db` while the program runs, gets `Sql.Connection` saying so; tasks of one program share it. Each connection checks foreign keys, as `Sqlite`'s.
+
+## Examples
+
+```hex
+Turso.connect("sqlite::memory:")->Result.isOk == true
+Turso.connect("sqlite::memory:", ~mvcc=false)->Result.isOk == true
+```
+*/
+pub let connect = (
+  url: string,
+  ~mvcc: bool=true,
+  ~replication: option<replication>=?,
+): result<t, Sql.sqlError> => {
+  let opened = switch replication {
+  | None => Native.tursoOpen(url, if mvcc { 1i64 } else { 0i64 })
+  | Some(_) if !mvcc => {
+    // Named, as `Sqlite` has a `failure` of the same shape.
+    let refused: Native.failure = {
+      code: "",
+      message: `"${url}" cannot be replicated with ~mvcc=false: a replication is in MVCC mode`,
+    }
+    Error(refused)
+  }
+  | Some(Writer(w)) => {
+    let keep = I64.fromInt(w.keep->Option.getOr(kept))
+    switch w.tls {
+    | Some(id) =>
+      Native.tursoOpenWriterTls(url, w.listen, w.token, keep, id.cert, id.key)
+    | None => Native.tursoOpenWriter(url, w.listen, w.token, keep)
+    }
+  }
+  | Some(Replica(r)) => {
+    let (tls, ca, name) = switch r.tls {
+    | Some(t) => (1i64, t.ca->Option.getOr(""), t.servername->Option.getOr(""))
+    | None => (0i64, "", "")
+    }
+    Native.tursoOpenReplica(url, r.writer, r.token, tls, ca, name)
+  }
+  }
+  let replica = switch replication {
+  | Some(Replica(_)) => true
+  | _ => false
+  }
+  switch opened {
+  | Ok(db) => Ok(database(db, replica))
+  | Error(f) => Error(failed(f))
+  }
+}
+
+/**
+How far a database is in its replication: on the writer what it has committed, on a replica what it has applied, as the writer's id, a generation of its log and an offset in it. `Position.toString` and `Position.fromString` carry it in a cookie or a header, for `waitFor`.
+*/
+pub opaque type position = {writer: string, generation: int, offset: int}
+
+/** A position as text, to carry it in a cookie or a header. */
+pub module Position = {
+  /**
+  `toString(p)` is the position as text, `<writer>.<generation>.<offset>`, which `fromString` reads back.
+
+  ## Examples
+
+  ```hex
+  let p = Turso.Position.fromString("ab.1.200")
+  p->Option.map(Turso.Position.toString) == Some("ab.1.200")
+  ```
+  */
+  pub let toString = (p: position): string =>
+    `${p.writer}.${Int.toString(p.generation)}.${Int.toString(p.offset)}`
+
+  /**
+  `fromString(text)` reads a position `toString` wrote, or `None` for text that is not one.
+
+  ## Examples
+
+  ```hex
+  Turso.Position.fromString("a cookie")->Option.isNone == true
+  ```
+  */
+  pub let fromString = (text: string): option<position> =>
+    switch text->String.split(".") {
+    | [writer, g, o] =>
+      switch (Int.parse(g), Int.parse(o)) {
+      | (Some(generation), Some(offset)) if generation >= 0 && offset >= 0 =>
+        Some({writer, generation, offset})
+      | _ => None
+      }
+    | _ => None
+    }
+}
+
+// The first row of a statement of the runtime's for replication.
+let firstRow = (
+  db: t,
+  sql: string,
+  args: array<Sql.value>,
+): option<array<Sql.value>> =>
+  switch Sql.execute(db, sql, args) {
+  | Ok(found) => found.rows->Array.at(0)
+  | Error(_) => None
+  }
+
+let intAt = (row: array<Sql.value>, i: int): option<int> =>
+  switch row->Array.at(i) {
+  | Some(Sql.Int(n)) => Some(n)
+  | _ => None
+  }
+
+let textAt = (row: array<Sql.value>, i: int): option<string> =>
+  switch row->Array.at(i) {
+  | Some(Sql.Text(t)) => Some(t)
+  | _ => None
+  }
+
+/**
+`position(db)` is how far `db` is: on the writer of a replication what it has committed, on a replica what it has applied. A database without replication has a position that `waitFor` takes at once.
+
+## Examples
+
+```hex
+switch Turso.connect("sqlite::memory:") {
+| Ok(db) => Turso.Position.toString(Turso.position(db)) == ".0.0"
+| Error(_) => false
+}
+```
+*/
+pub let position = (db: t): position =>
+  switch firstRow(db, "PRAGMA hex_position", []) {
+  | Some(row) => {
+    writer: textAt(row, 0)->Option.getOr(""),
+    generation: intAt(row, 1)->Option.getOr(0),
+    offset: intAt(row, 2)->Option.getOr(0),
+  }
+  | None => {writer: "", generation: 0, offset: 0}
+  }
+
+/**
+`waitFor(db, position, ~ms=5000)` returns when the replica `db` is as far as `position`, which the writer gave after a write, so that a read after it sees the write. It is an `Error` when `ms` milliseconds pass first, or when the position is another writer's. On the writer, and on a database without replication, it returns at once.
+
+## Examples
+
+```hex ignore
+let at = Turso.Position.fromString(cookie)
+let seen = at->Option.map(p => db->Turso.waitFor(p))
+```
+*/
+pub let waitFor = (
+  db: t,
+  p: position,
+  ~ms: int=5000,
+): result<unit, Sql.sqlError> => {
+  let args = [Sql.Text(Position.toString(p)), Sql.Int(ms)]
+  Sql.execute(db, "PRAGMA hex_wait_for", args)->Result.map(_ => ())
+}
+
+/** The role of a database in a replication, as `replication` says it. */
+pub type role = Writing | Following
+
+/** A replica connected to a writer, and how far it has been sent the log. */
+pub type replicaAt = {address: string, position: position}
+
+/**
+A replication as `replication` gives it: the role, the position, the writer's address (the address the writer listens at, on the writer), whether the replica is connected, whether it is ready (connected and as far as its writer; the writer always is), the writer's last known position and how long ago it was heard, on the writer the replicas connected, and on a replica that stopped following, why. A health check of a replica answers with `ready`, so that traffic goes elsewhere while it is not.
+*/
+pub type status = {
+  role: role,
+  position: position,
+  writer: string,
+  connected: bool,
+  ready: bool,
+  writerPosition: option<position>,
+  heard: option<Duration.t>,
+  replicas: array<replicaAt>,
+  stopped: option<string>,
+}
+
+/**
+`replication(db)` is `None` for a database opened without `~replication`, and otherwise its `status`.
+
+## Examples
+
+```hex
+switch Turso.connect("sqlite::memory:") {
+| Ok(db) => Turso.replication(db)->Option.isNone
+| Error(_) => false
+}
+```
+*/
+pub let replication = (db: t): option<status> => {
+  let Some(row) = firstRow(db, "PRAGMA hex_replication", []) else {
+    return None
+  }
+  let writer = textAt(row, 1)->Option.getOr("")
+  let at = (g: option<int>, o: option<int>): option<position> =>
+    switch (g, o) {
+    | (Some(generation), Some(offset)) => Some({writer, generation, offset})
+    | _ => None
+    }
+  let role = if textAt(row, 0) == Some("writer") { Writing } else { Following }
+  let replicas = switch Sql.execute(db, "PRAGMA hex_replicas", []) {
+  | Ok(found) =>
+    found.rows->Array.map(r => {
+      address: textAt(r, 0)->Option.getOr(""),
+      position: {
+        writer,
+        generation: intAt(r, 1)->Option.getOr(0),
+        offset: intAt(r, 2)->Option.getOr(0),
+      },
+    })
+  | Error(_) => []
+  }
+  Some({
+    role,
+    position: {
+      writer,
+      generation: intAt(row, 2)->Option.getOr(0),
+      offset: intAt(row, 3)->Option.getOr(0),
+    },
+    writer: textAt(row, 4)->Option.getOr(""),
+    connected: intAt(row, 5) == Some(1),
+    ready: intAt(row, 10) == Some(1),
+    writerPosition: at(intAt(row, 6), intAt(row, 7)),
+    heard: intAt(row, 8)->Option.map(Duration.milliseconds),
+    replicas,
+    stopped: textAt(row, 9),
+  })
+}

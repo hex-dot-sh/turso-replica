@@ -1,0 +1,35 @@
+{
+  "dialect": "sqlite",
+  "hexSnapshot": 1,
+  "schema": "tenant",
+  "tables": [
+    {
+      "columns": [
+        {
+          "checks": [],
+          "default": null,
+          "identity": false,
+          "name": "id",
+          "nullable": false,
+          "primary": true,
+          "references": null,
+          "type": "integer",
+          "unique": false
+        },
+        {
+          "checks": [],
+          "default": null,
+          "identity": false,
+          "name": "title",
+          "nullable": false,
+          "primary": false,
+          "references": null,
+          "type": "text",
+          "unique": false
+        }
+      ],
+      "indexes": [],
+      "name": "projects"
+    }
+  ]
+}

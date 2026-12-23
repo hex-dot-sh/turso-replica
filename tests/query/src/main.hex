@@ -1,0 +1,22 @@
+// `Query` on Turso writes SQLite's SQL: each case gives the same rows on
+// both.
+let both = (
+  name: string,
+  case: (Turso.t) => result<array<string>, Sql.sqlError>,
+  lite: (Sqlite.t) => result<array<string>, Sql.sqlError>,
+): result<unit, Sql.sqlError> => {
+  let a = case(Turso.connect("sqlite::memory:")?)?
+  let b = lite(Sqlite.connect("sqlite::memory:")?)?
+  if a != b {
+    Console.log(`${name} on SQLite: ${b}`)
+  }
+  for line in a { Console.log(line) }
+  Ok()
+}
+
+pub let main = (_args: array<string>): result<unit, Sql.sqlError> => {
+  both("crud", Crud.crud, Crud.crud)?
+  both("limited", Limited.limited, Limited.limited)?
+  both("keys", Keys.keys, Keys.keys)?
+  both("joins", Joins.joins, Joins.joins)
+}

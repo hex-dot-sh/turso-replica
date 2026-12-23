@@ -1,0 +1,9 @@
+target/
+src/native.hex
+/tests/*/*
+!/tests/*/src/
+!/tests/*/migrations/
+!/tests/*/hex.toml
+!/tests/*/expected.txt
+/bench/write/bench-write
+.DS_Store

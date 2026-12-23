@@ -1,0 +1,87 @@
+let created = (base: string, name: string): result<string, Sql.sqlError> =>
+  if base == "memory" {
+    Ok("sqlite::memory:")
+  } else {
+    Ok(`sqlite:${base}/${name}.db`)
+  }
+
+let report = (db: Turso.t): result<unit, Sql.sqlError> => {
+  let projects = Tenant.projects->Query.sortBy(p => p.id, Query.Asc)
+  for p in db->Query.all(projects)? {
+    Console.log(`project ${p.title}`)
+  }
+  let history = `select "schema", "name" from "hex_migrations" order by "name"`
+  for row in Sql.execute(db, history, [])?.rows {
+    let texts = row->Array.map(v =>
+      switch v {
+      | Sql.Text(t) => t
+      | _ => "?"
+      }
+    )
+    Console.log(`ran ${texts->Array.join(" ")}`)
+  }
+  Ok()
+}
+
+let shown = (done: result<unit, Sql.sqlError>): string =>
+  switch done {
+  | Ok() => "migrated"
+  | Error(e) => `error: ${Sql.message(e)}`
+  }
+
+// A new client: its database, migrated twice from code, and its seed.
+let client = (base: string, name: string): result<unit, Sql.sqlError> => {
+  let db = Turso.connect(created(base, name)?)?
+  db->Query.migrate(Tenant.schema)?
+  db->Query.migrate(Tenant.schema)?
+  let _ = db->Query.run(Query.insert(Tenant.projects, {title: name}))?
+  report(db)
+}
+
+// Six tasks that migrate one new database at once.
+let tasks = (base: string, name: string): result<unit, Sql.sqlError> => {
+  let db = Turso.connect(created(base, name)?)?
+  let done = Task.map([1, 2, 3, 4, 5, 6], _ => db->Query.migrate(Tenant.schema))
+  Console.log(done->Array.map(shown)->Array.join(", "))
+  report(db)
+}
+
+let migrate = (url: string): result<unit, Sql.sqlError> => {
+  let db = Turso.connect(url)?
+  let done = db->Query.migrate(Tenant.schema)
+  Console.log(shown(done))
+  if done->Result.isOk {
+    report(db)?
+  }
+  Ok()
+}
+
+// A program that keeps the database open until it is stopped, and says
+// so in the file `ready`.
+let hold = (url: string, ready: string): result<unit, Sql.sqlError> => {
+  let db = Turso.connect(url)?
+  let _ = Fs.writeText(ready, "held")
+  Task.sleep(~ms=60000)
+  Sql.close(db)
+  Ok()
+}
+
+// A migration recorded by a program newer than this one.
+let record = (url: string, name: string): result<unit, Sql.sqlError> => {
+  let db = Turso.connect(url)?
+  let insert = `insert into "hex_migrations" ("schema", "name") values ('saas/tenant', '${name}')`
+  Sql.executeMultiple(db, insert)
+}
+
+pub let main = (args: array<string>): result<unit, Sql.sqlError> => {
+  let at = (i: int) => args->Array.at(i)->Option.getOr("")
+  switch at(0) {
+  | "client" => client(at(1), at(2))
+  | "tasks" => tasks(at(1), at(2))
+  | "migrate" => migrate(at(1))
+  | "record" => record(at(1), at(2))
+  | "hold" => hold(at(1), at(2))
+  | "empty" => created(at(1), at(2))->Result.map(_ => ())
+  | other => Error(Sql.Connection(`no mode ${other}`))
+  }
+}

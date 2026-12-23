@@ -1,0 +1,22 @@
+[package]
+name = "hex-turso"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+hex-ffi = "0.0.1"
+# The engine, and the decoder and replay session a replica applies the
+# writer's log with. Pinned: Turso is in beta.
+turso_core = { version = "=0.8.4", features = ["pure-rust-crypto"] }
+turso_sync_engine = "=0.8.4"
+genawaiter = { version = "0.99.1", default-features = false }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+
+[workspace]

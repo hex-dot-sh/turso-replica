@@ -1,0 +1,248 @@
+// Joins and queries built while the program runs, on any
+// database: `Query.find` in `Query.map` looks one row up for each row in
+// the same statement, with `inner join` for a required reference and
+// `left join` for an optional one, also on the same table; a query built
+// on a query value (`if` and `switch` around `Query.filter`) is put
+// together from texts written when building. A database that counts its
+// statements shows that each query runs once, whatever its rows. `joins`
+// prints the same lines on SQLite (`e2e.rs`) and on PostgreSQL
+// (`package.rs`, through `scripts/postgres.sh`), where one program runs
+// it on both.
+
+@deriving(Query.Table)
+@name("people")
+type person = {
+  @primary @uuid id: string,
+  @unique email: string,
+  name?: string,
+  @references(person) @onDelete(SetNull) managerId?: string,
+}
+
+@deriving(Query.Table)
+@name("coupons")
+type coupon = {
+  @primary @autoIncrement id: int,
+  @unique code: string,
+  percent: int,
+  expires: Date.t,
+}
+
+@deriving(Query.Table)
+@name("sales")
+type sale = {
+  @primary @autoIncrement id: int,
+  @references(person) @onDelete(Cascade) buyer: string,
+  @references(coupon) couponId?: int,
+  total: int,
+  at: Date.t,
+}
+
+type saleRow = {id: int, total: int, buyer: option<person>, coupon: option<coupon>}
+type managed = {email: string, manager: option<person>}
+type withCode = {total: int, code: option<coupon>}
+
+let postgresTables = [
+  "drop table if exists \"sales\";\n",
+  "drop table if exists \"coupons\";\n",
+  "drop table if exists \"people\";\n",
+  "create table \"people\" (\n",
+  "  \"id\" uuid not null primary key default gen_random_uuid(),\n",
+  "  \"email\" text collate \"C\" not null unique,\n",
+  "  \"name\" text collate \"C\",\n",
+  "  \"manager_id\" uuid references \"people\" (\"id\") on delete set null\n",
+  ");\n",
+  "create table \"coupons\" (\n",
+  "  \"id\" bigint not null primary key generated always as identity,\n",
+  "  \"code\" text collate \"C\" not null unique,\n",
+  "  \"percent\" bigint not null,\n",
+  "  \"expires\" timestamptz not null\n",
+  ");\n",
+  "create table \"sales\" (\n",
+  "  \"id\" bigint not null primary key generated always as identity,\n",
+  "  \"buyer\" uuid not null references \"people\" (\"id\") on delete cascade,\n",
+  "  \"coupon_id\" bigint references \"coupons\" (\"id\"),\n",
+  "  \"total\" bigint not null,\n",
+  "  \"at\" timestamptz not null\n",
+  ");",
+]->Array.join("")
+
+let sqliteTables = [
+  "drop table if exists \"sales\";\n",
+  "drop table if exists \"coupons\";\n",
+  "drop table if exists \"people\";\n",
+  "create table \"people\" (\n",
+  "  \"id\" text not null primary key default (lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-' || substr('89ab', 1 + (abs(random()) % 4), 1) || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6)))),\n",
+  "  \"email\" text not null unique,\n",
+  "  \"name\" text,\n",
+  "  \"manager_id\" text references \"people\" (\"id\") on delete set null\n",
+  ");\n",
+  "create table \"coupons\" (\n",
+  "  \"id\" integer not null primary key,\n",
+  "  \"code\" text not null unique,\n",
+  "  \"percent\" integer not null,\n",
+  "  \"expires\" text not null\n",
+  ");\n",
+  "create table \"sales\" (\n",
+  "  \"id\" integer not null primary key,\n",
+  "  \"buyer\" text not null references \"people\" (\"id\") on delete cascade,\n",
+  "  \"coupon_id\" integer references \"coupons\" (\"id\"),\n",
+  "  \"total\" integer not null,\n",
+  "  \"at\" text not null\n",
+  ");",
+]->Array.join("")
+
+// What a run of `Query.insert` gave back: the one row.
+let one = (row: option<'a>, what: string): result<'a, Sql.sqlError> =>
+  switch row {
+  | Some(r) => Ok(r)
+  | None => Error(Sql.Decode(`no ${what}`))
+  }
+
+// `db`, adding one to `n` for each statement it runs.
+let counting = (db: Sql.t<'d>, n: Shared.t<int>): Sql.t<'d> => {
+  ...db,
+  execute: (sql, args, named) => {
+    let _ = Shared.update(n, k => k + 1)
+    db.execute(sql, args, named)
+  },
+}
+
+// The rows of a sale, with its buyer and its coupon looked up.
+let withRows = (q: Query.query<sale>) =>
+  q->Query.map(s => {
+    id: s.id,
+    total: s.total,
+    buyer: people->Query.find(p => p.id == s.buyer),
+    coupon: coupons->Query.find(c => Some(c.id) == s.couponId),
+  })
+
+let shown = (r: saleRow): string => {
+  let buyer = r.buyer->Option.map(p => p.email)->Option.getOr("-")
+  let coupon = r.coupon->Option.map(c => `${c.code} ${Date.toISOString(c.expires)}`)
+  `${r.id} ${r.total} ${buyer} ${coupon->Option.getOr("-")}`
+}
+
+// Sales chosen while the program runs: each `if` and `switch` adds to the
+// query, which still runs as one statement.
+let search = (
+  ~buyer: option<string>,
+  ~min: option<int>,
+  ~newest: bool,
+  ~page: int,
+): Query.query<saleRow> => {
+  let mut q: Query.query<sale> = sales
+  switch buyer {
+  | Some(b) => q = q->Query.filter(s => s.buyer == b)
+  | None => ()
+  }
+  switch min {
+  | Some(m) => q = q->Query.filter(s => s.total >= m)
+  | None => ()
+  }
+  if newest {
+    q = q->Query.sortBy(s => s.at, Query.Desc)
+  } else {
+    q = q->Query.sortBy(s => s.id, Query.Asc)
+  }
+  withRows(q->Query.skip(page * 3)->Query.take(3))
+}
+
+pub let joins = (db: Sql.t<'d>): result<array<string>, Sql.sqlError> => {
+  let mut out = []
+  let tables = if db.dialect == "postgres" { postgresTables } else { sqliteTables }
+  Sql.executeMultiple(db, tables)?
+
+  let ana = one(db->Query.first(Query.insert(people, {email: "ana@example.com", name: "Ana"}))?, "ana")?
+  let bo = one(db->Query.first(Query.insert(people, {email: "bo@example.com", managerId: ana.id}))?, "bo")?
+  let cy = one(db->Query.first(Query.insert(people, {email: "cy@example.com", name: "Cy", managerId: bo.id}))?, "cy")?
+  let expires = Date.fromTime(1735689600000)
+  let ten = one(db->Query.first(Query.insert(coupons, {code: "TEN", percent: 10, expires}))?, "ten")?
+  let _ = db->Query.run(Query.insert(coupons, {code: "HALF", percent: 50, expires}))?
+  let buyers = [ana, bo, cy]
+  for i in 1 to 9 {
+    let couponId = if i % 4 == 0 { Some(ten.id) } else { None }
+    let at = Date.fromTime(1700000000000 + i * 60000)
+    let row: saleInsert = {buyer: buyers->Array.unsafeGet(i % 3).id, couponId: ?couponId, total: i * 10, at}
+    let _ = db->Query.run(Query.insert(sales, row))?
+  }
+
+  // Every sale with its buyer and coupon: one statement for all rows.
+  let n = Shared.make(0)
+  let counted = counting(db, n)
+  let all = counted->Query.all(sales->Query.sortBy(s => s.id, Query.Asc)->withRows)?
+  out->Array.push(`all: ${Array.length(all)} rows in ${Shared.get(n)} statement`)
+  for r in all {
+    out->Array.push(shown(r))
+  }
+
+  // A person and their manager, from the same table.
+  let managers = counted->Query.all(
+    people
+    ->Query.sortBy(p => p.email, Query.Asc)
+    ->Query.map(p => {email: p.email, manager: people->Query.find(m => Some(m.id) == p.managerId)}),
+  )?
+  let names = managers->Array.map(m => {
+    let manager = m.manager->Option.map(p => `${p.email} ${p.name}`)->Option.getOr("-")
+    `${m.email} -> ${manager}`
+  })
+  out->Array.push(`managers: ${names}`)
+
+  // Looked up by a unique column and a value from outside.
+  let code = "HALF"
+  let half = counted->Query.all(
+    sales
+    ->Query.filter(s => s.total >= 80)
+    ->Query.sortBy(s => s.total, Query.Desc)
+    ->Query.map(s => {total: s.total, code: coupons->Query.find(c => c.code == code)}),
+  )?
+  let halves = half->Array.map(h => (h.total, h.code->Option.map(c => c.percent)))
+  out->Array.push(`by code: ${halves}`)
+  out->Array.push(`statements: ${Shared.get(n)}`)
+
+  // Built while the program runs, one statement each.
+  let before = Shared.get(n)
+  let pages = [
+    search(~buyer=None, ~min=None, ~newest=false, ~page=0),
+    search(~buyer=None, ~min=None, ~newest=false, ~page=2),
+    search(~buyer=Some(bo.id), ~min=None, ~newest=true, ~page=0),
+    search(~buyer=Some(cy.id), ~min=Some(40), ~newest=false, ~page=0),
+    search(~buyer=None, ~min=Some(50), ~newest=true, ~page=1),
+  ]
+  for page in pages {
+    let rows = counted->Query.all(page)?
+    out->Array.push(`page: ${rows->Array.map(r => (r.id, r.total, r.buyer->Option.map(p => p.email)))}`)
+  }
+  let mut q: Query.query<sale> = sales
+  if ana.name != None {
+    q = q->Query.filter(s => s.couponId != None)
+  }
+  let counts = counted->Query.first(q->Query.count)?
+  let any = counted->Query.first(q->Query.filter(s => s.total > 1000)->Query.exists)?
+  let firstOne = counted->Query.first(withRows(q->Query.sortBy(s => s.total, Query.Desc)))?
+  out->Array.push(`built: ${counts} ${any} ${firstOne->Option.map(shown)}`)
+  out->Array.push(`statements: ${Shared.get(n) - before} for ${Array.length(pages) + 3} queries`)
+  let cheap = if ana.name == None { sales } else { sales->Query.filter(s => s.total < 30) }
+  let inline = counted->Query.all(
+    (if ana.name == None { sales } else { cheap })->Query.sortBy(s => s.id, Query.Desc)->Query.map(s => s.total),
+  )?
+  out->Array.push(`inline: ${inline}`)
+
+  // Deleting a buyer deletes their sales; a manager's people keep theirs.
+  let _ = db->Query.run(people->Query.filter(p => p.id == bo.id)->Query.delete)?
+  let left = db->Query.all(withRows(sales->Query.sortBy(s => s.id, Query.Asc)))?
+  out->Array.push(`left: ${left->Array.map(r => (r.id, r.buyer->Option.map(p => p.email)))}`)
+  let orphans = db->Query.all(
+    people->Query.map(p => {email: p.email, manager: people->Query.find(m => Some(m.id) == p.managerId)}),
+  )?
+  let alone = orphans->Array.filter(m => m.manager == None)->Array.map(m => m.email)
+  out->Array.push(`without manager: ${alone->Array.toSorted(compare)}`)
+
+  // A query that writes cannot start another.
+  let w: Query.query<coupon> = Query.insert(coupons, {code: "NO", percent: 1, expires})
+  let refused = switch db->Query.all(w->Query.filter(c => c.percent > 0)) {
+  | Ok(_) => "ran"
+  | Error(e) => Sql.message(e)
+  }
+  out->Array.push(`refused: ${refused}`)
+  Ok(out)
+}

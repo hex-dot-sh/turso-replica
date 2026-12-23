@@ -1,0 +1,68 @@
+# turso
+
+[Turso](https://github.com/tursodatabase/turso), SQLite written again in Rust, for [Hex](https://hex.sh): transactions that write at the same time, and replicas that answer reads from their own file. Experimental, as Turso is in beta.
+
+```rescript
+@deriving(Query.Table)
+@name("users")
+type user = {@primary @autoIncrement id: int, name: string}
+
+let schema = Sqlite.schema("main", [users])
+
+pub let main = (_args: array<string>): result<unit, Sql.sqlError> => {
+  let db = Turso.connect("file:app.db")?
+  db->Query.migrate(schema)?
+  let _ = db->Query.run(Query.insert(users, {name: "Ana"}))?
+  Console.log(db->Query.all(users)?)
+  Ok()
+}
+```
+
+## Install
+
+```sh
+hex add github.com/hex-dot-sh/turso
+```
+
+The engine is built from source by `hex build`, so it needs [Rust](https://rustup.rs) and a C compiler; the first build takes a few minutes.
+
+## The database
+
+`Turso.t` is `Sqlite.t`: `Sql` and `Query` take it as any SQLite database, and a schema is written with `Sqlite.schema`. The URLs are SQLite's: `sqlite:app.db`, `file:app.db`, or `sqlite::memory:`.
+
+- **MVCC mode** (the default). Transactions run at once. Two that change the same row conflict: the one that finds it fails with `Sql.Database` of code `SQLITE_BUSY_SNAPSHOT`. `Sql.isConflict` tells it, and `Sql.transaction(~retries=n)` runs the function again. The `sqlite3` tool cannot read a file in this mode.
+- **WAL mode**, with `Turso.connect(url, ~mvcc=false)`. One transaction writes at a time, the others wait, and `sqlite3` reads the file. Opening a file in the other mode changes it and keeps its rows.
+- **One program at a time opens a file.** Another gets a `Sql.Connection` error. The tasks of one program share it.
+- **Migrations.** `hex db generate` writes them, and `Query.migrate` runs them when the program starts. `hex db migrate` and `hex db push` open a file with SQLite, not with Turso, so do not use them on a file in MVCC mode.
+
+## Replication
+
+One program writes, and others follow it. Each has its own file, so a replica answers a read with no network in between.
+
+```rescript
+let role =
+  if Env.get("PRIMARY") == Some("1") {
+    Turso.Writer({listen: "0.0.0.0:7000", token})
+  } else {
+    Turso.Replica({writer: "10.0.0.1:7000", token})
+  }
+let db = Turso.connect("file:app.db", ~replication=role)?
+```
+
+- **The writer** sends a transaction after it is safe in its own file, and does not wait for replicas. A commit that no replica has yet is lost if the writer's file is. It keeps up to `keep` bytes (64 MB) of the log it sent, in `app.db-replication/`, for replicas that come back.
+- **A replica** applies whole transactions in the writer's order. A new one first takes a copy of the database, inside `connect`, which returns once the replica is as far as its writer. While the writer is away it answers from what it has and tries again.
+- **A write on a replica** fails with `SQLITE_READONLY`, and the message names the writer. Sending the request on is up to the program.
+- **`token`** is a secret both sides are given. It is proved without being sent.
+- **TLS.** The writer takes `tls: {cert, key}` as PEM texts, and a replica `tls: {ca?, servername?}`. Without it rows cross the network as they are: use that on a private network only.
+- **Reading your own write.** `Turso.position(db)` on the writer says how far it is, `Turso.Position.toString` puts it in a cookie or a header, and `Turso.waitFor(db, position, ~ms=5000)` on a replica waits until it is that far.
+- **Health.** `Turso.replication(db)` gives the role, whether a replica is connected and ready, how long ago it heard the writer, and why it stopped if it did.
+- **Migrations** run on the writer. `Query.migrate` on a replica waits for them.
+- **Another writer** is made by hand: stop the writer, start a replica as `Turso.Writer`, and start the others with its address. Nothing stops two writers from running at once.
+- The writer and its replicas must be built with the same version of this package.
+
+## Development
+
+```sh
+tests/run.sh       # each program in tests/, then the crate's tests
+bench/write.sh     # writes per second beside SQLite
+```

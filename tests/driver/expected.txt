@@ -1,0 +1,22 @@
+sqlite
+(1, Some(1))
+(1, Some(2))
+[{id: 1, name: "Ann", email: "ann@example.com", admin: true, avatar: Some(706e67)}, {id: 2, name: "Bo", email: "bo@example.com", admin: false, avatar: None}]
+(1, None)
+(["name", "f", "z"], [[Text("Bo"), Float(1.5), Null]], 0)
+Error(UNIQUE constraint failed: users.email (SQLITE_CONSTRAINT_UNIQUE))
+Error(no such table: nowhere (SQLITE_ERROR))
+Error(the statement takes 1 argument, and 0 were given (SQLITE_RANGE))
+Error(NOT NULL constraint failed: users.email (SQLITE_CONSTRAINT_NOTNULL))
+2
+[[], [[Int(3)]]]
+Ok(Error("deleted 3, then changed my mind"))
+3
+Ok(Ok(1))
+2
+Ok(Error("cannot start a transaction within a transaction (SQLITE_ERROR)"))
+Error(the database is closed)
+400
+400
+Error("sqlite:" names no database file; write sqlite:app.db, or sqlite::memory: for one in memory)
+Error(cannot open /no/such/dir/x.db: unable to open database file (SQLITE_CANTOPEN))

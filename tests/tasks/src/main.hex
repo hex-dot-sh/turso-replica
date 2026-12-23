@@ -1,0 +1,124 @@
+// Tasks that each run `times` transactions, each of which inserts a row
+// and waits a moment before it commits: how many transactions were open
+// at once at most, and how many rows there are.
+let together = (db: Sql.t<'d>, tasks: int, times: int): result<(int, int), Sql.sqlError> => {
+  db->Sql.executeMultiple("drop table if exists rows; create table rows (task integer, n integer)")?
+  let inside = Shared.make(0)
+  let most = Shared.make(0)
+  let errors = Shared.make(0)
+  Task.scope(s => {
+    for t in 1 to tasks {
+      s->Task.spawn(() => {
+        for n in 1 to times {
+          let done = db->Sql.transaction(tx => {
+            let now = inside->Shared.update(k => k + 1)
+            let _ = most->Shared.update(m => Math.max(m, now))
+            let _ = tx->Sql.execute("insert into rows values (?, ?)", [Sql.Int(t), Sql.Int(n)])?
+            Task.sleep(~ms=2)
+            let _ = inside->Shared.update(k => k - 1)
+            Ok()
+          })
+          switch done {
+          | Ok(Ok()) => ()
+          | other => {
+            Console.log(other)
+            let _ = errors->Shared.update(k => k + 1)
+          }
+          }
+        }
+      })
+    }
+  })
+  let rs = db->Sql.execute("select count(*) as n from rows", [])?
+  let rows = switch rs->Sql.get(0, "n") {
+  | Some(Sql.Int(n)) => n
+  | _ => -1
+  }
+  Console.log(`${tasks} tasks: ${rows} rows, ${errors->Shared.get} errors, together ${most->Shared.get > 1}`)
+  Ok((rows, most->Shared.get))
+}
+
+// `tasks` tasks that add 1 to one row `times` times each, each time in a
+// transaction that reads the row and writes it: with `retries`, those
+// that conflict run again.
+let counter = (db: Sql.t<'d>, tasks: int, times: int, retries: int): result<unit, Sql.sqlError> => {
+  db->Sql.executeMultiple("drop table if exists c; create table c (id integer primary key, n integer not null)")?
+  let _ = db->Sql.execute("insert into c values (1, 0)", [])?
+  let lost = Shared.make(0)
+  Task.scope(s => {
+    for _ in 1 to tasks {
+      s->Task.spawn(() => {
+        for _ in 1 to times {
+          let done = db->Sql.transaction(tx => {
+            let rs = tx->Sql.execute("select n from c where id = 1", [])?
+            let n = switch rs->Sql.get(0, "n") {
+            | Some(Sql.Int(n)) => n
+            | _ => -1
+            }
+            let _ = tx->Sql.execute("update c set n = ? where id = 1", [Sql.Int(n + 1)])?
+            Ok()
+          }, ~retries)
+          switch done {
+          | Ok(Ok()) => ()
+          | Error(e) if Sql.isConflict(e) => { let _ = lost->Shared.update(k => k + 1) }
+          | other => Console.log(other)
+          }
+        }
+      })
+    }
+  })
+  let rs = db->Sql.execute("select n from c", [])?
+  let n = switch rs->Sql.get(0, "n") {
+  | Some(Sql.Int(n)) => n
+  | _ => -1
+  }
+  // Each transaction either added 1 or was lost to a conflict.
+  let all = tasks * times
+  Console.log(
+    if retries > 0 { `counter: ${n}` } else { `adds up: ${n + lost->Shared.get == all}` },
+  )
+  Ok()
+}
+
+let code = (r: result<'a, Sql.sqlError>): string =>
+  switch r {
+  | Ok(_) => "ok"
+  | Error(Sql.Database({code})) => code
+  | Error(e) => `${e}`
+  }
+
+pub let main = (args: array<string>): result<unit, Sql.sqlError> => {
+  let db = Turso.connect(`file:${args->Array.unsafeGet(0)}/mvcc.db`)?
+  let _ = together(db, 8, 10)?
+  let _ = together(db, 32, 5)?
+  // Two transactions that change one row: the second to write it
+  // conflicts, and so is refused its next statements; its function gives
+  // `Error`, and `transaction` gives the conflict.
+  db->Sql.executeMultiple("create table one (id integer primary key, n integer)")?
+  let _ = db->Sql.execute("insert into one values (1, 0)", [])?
+  let (first, finishFirst) = db.begin()?
+  let _ = first->Sql.execute("update one set n = 1 where id = 1", [])?
+  let second = db->Sql.transaction(tx => {
+    let wrote = tx->Sql.execute("update one set n = 2 where id = 1", [])
+    Console.log(`second: ${code(wrote)}, conflict ${wrote->Result.mapError(Sql.isConflict) == Error(true)}`)
+    Console.log(`then: ${code(tx->Sql.execute("select 1", []))}`)
+    Error("gave up")
+  })
+  Console.log(`transaction: ${code(second)}`)
+  Console.log(`first: ${code(finishFirst(true))}`)
+  Console.log(db->Sql.execute("select n from one", [])?.rows)
+  // Without `~retries` the transactions that conflict are lost; with
+  // them, every one counts.
+  counter(db, 8, 100, 0)?
+  counter(db, 8, 100, 1000)?
+  Sql.close(db)
+  // In WAL mode a transaction waits for the one that writes: none is
+  // open at once, and none conflicts.
+  let wal = Turso.connect(`file:${args->Array.unsafeGet(0)}/wal.db`, ~mvcc=false)?
+  let _ = together(wal, 8, 10)?
+  counter(wal, 8, 100, 0)?
+  counter(wal, 4, 50, 1)?
+  Sql.close(wal)
+  Console.log(Turso.connect("file:x.db?cache=shared"))
+  Ok()
+}

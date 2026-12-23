@@ -1,0 +1,13 @@
+8 tasks: 80 rows, 0 errors, together true
+32 tasks: 160 rows, 0 errors, together true
+second: SQLITE_BUSY_SNAPSHOT, conflict true
+then: SQLITE_BUSY_SNAPSHOT
+transaction: SQLITE_BUSY_SNAPSHOT
+first: ok
+[[Int(1)]]
+adds up: true
+counter: 800
+8 tasks: 80 rows, 0 errors, together false
+adds up: true
+counter: 200
+Error("file:x.db?cache=shared" asks for `cache=shared`, which Turso does not take; its URL takes `?mode=ro` alone)

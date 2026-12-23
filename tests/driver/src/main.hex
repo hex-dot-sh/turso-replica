@@ -1,0 +1,102 @@
+// The statements a driver runs, on Turso in MVCC mode, or in WAL mode with
+// `WAL=1`: the values, errors and codes are those SQLite gives.
+module Lite = {
+  pub let connect = (url: string): result<Turso.t, Sql.sqlError> =>
+    Turso.connect(url, ~mvcc=Env.get("WAL") != Some("1"))
+}
+
+@deriving(Sql)
+type user = {id: int, name: string, email: string, admin: bool, avatar: option<bytes>}
+
+let everyone = (db: Sql.t<'d>): result<array<user>, Sql.sqlError> => {
+  let rs = db->Sql.execute("select id, name, email, admin, avatar from users order by id", [])?
+  rs->Sql.rows
+}
+
+let count = (db: Sql.t<'d>, table: string): int =>
+  switch db->Sql.execute(`select count(*) as n from ${table}`, []) {
+  | Ok(rs) =>
+    switch rs->Sql.get(0, "n") {
+    | Some(Sql.Int(n)) => n
+    | _ => -1
+    }
+  | Error(_) => -1
+  }
+
+pub let main = (_args: array<string>): result<unit, Error.t> => {
+  let db = Lite.connect("sqlite::memory:")?
+  Console.log(db.dialect)
+  db->Sql.executeMultiple("create table users (id integer primary key, name text not null, email text unique not null, admin integer not null, avatar blob);")?
+  let ann = {id: 0, name: "Ann", email: "ann@example.com", admin: true, avatar: Some(Bytes.fromString("png"))}
+  let made = db->Sql.execute("insert into users (name, email, admin, avatar) values (:name, :email, :admin, :avatar)", [], ~named=userToSql(ann))?
+  Console.log((made.rowsAffected, made.lastInsertRowid))
+  let bo = db->Sql.execute("insert into users (name, email, admin) values (?, ?, ?)", [Sql.Text("Bo"), Sql.Text("bo@example.com"), Sql.Bool(false)])?
+  Console.log((bo.rowsAffected, bo.lastInsertRowid))
+  Console.log(everyone(db)?)
+  let changed = db->Sql.execute("update users set admin = 1 where id = ?", [Sql.Int(2)])?
+  Console.log((changed.rowsAffected, changed.lastInsertRowid))
+  let read = db->Sql.execute("select name, 1.5 as f, null as z from users where id = 2", [])?
+  Console.log((read.columns, read.rows, read.rowsAffected))
+  Console.log(db->Sql.execute("insert into users (name, email, admin) values ('C', 'ann@example.com', 0)", []))
+  Console.log(db->Sql.execute("select * from nowhere", []))
+  Console.log(db->Sql.execute("select ?", []))
+  Console.log(db->Sql.batch([
+    Sql.statement("insert into users (name, email, admin) values ('D', 'd@example.com', 0)"),
+    Sql.statement("insert into users (name) values ('E')"),
+  ]))
+  Console.log(count(db, "users"))
+  let sets = db->Sql.batch([
+    Sql.statement("insert into users (name, email, admin) values (?, ?, 0)", ~args=[Sql.Text("D"), Sql.Text("d@example.com")]),
+    Sql.statement("select count(*) as n from users"),
+  ])?
+  Console.log(sets->Array.map(s => s.rows))
+  let undone = db->Sql.transaction(tx =>
+    switch tx->Sql.execute("delete from users", []) {
+    | Ok(rs) => Error(`deleted ${rs.rowsAffected}, then changed my mind`)
+    | Error(e) => Error(Sql.message(e))
+    }
+  )
+  Console.log(undone)
+  Console.log(count(db, "users"))
+  let kept = db->Sql.transaction(tx =>
+    switch tx->Sql.execute("delete from users where id = ?", [Sql.Int(1)]) {
+    | Ok(rs) => Ok(rs.rowsAffected)
+    | Error(e) => Error(Sql.message(e))
+    }
+  )
+  Console.log(kept)
+  Console.log(count(db, "users"))
+  let nested = db->Sql.transaction(tx =>
+    switch tx.begin() {
+    | Ok(_) => Ok("nested")
+    | Error(e) => Error(Sql.message(e))
+    }
+  )
+  Console.log(nested)
+  db->Sql.close
+  Console.log(db->Sql.execute("select 1", []))
+
+  let url = Env.get("TEST_DB")->Option.getOr("sqlite::memory:")
+  let file = Lite.connect(url)?
+  file->Sql.executeMultiple("create table hits (task integer not null, n integer not null)")?
+  Task.scope(s => {
+    for t in 1 to 8 {
+      s->Task.spawn(() => {
+        for n in 1 to 50 {
+          switch file->Sql.execute("insert into hits values (?, ?)", [Sql.Int(t), Sql.Int(n)]) {
+          | Ok(_) => ()
+          | Error(e) => Console.log(e)
+          }
+        }
+      })
+    }
+  })
+  Console.log(count(file, "hits"))
+  file->Sql.close
+  let again = Lite.connect(url)?
+  Console.log(count(again, "hits"))
+  again->Sql.close
+  Console.log(Lite.connect("sqlite:"))
+  Console.log(Lite.connect("file:/no/such/dir/x.db"))
+  Ok()
+}

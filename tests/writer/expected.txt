@@ -1,0 +1,7 @@
+plain: HEXTURSO, 44 bytes
+[[Int(1)]]
+tls: HEXTURSO, 44 bytes
+Error("file:DIR/wal.db" cannot be replicated with ~mvcc=false: a replication is in MVCC mode)
+Error(the token of a replication is empty: give both sides the same secret)
+Error("sqlite::memory:" cannot be replicated: the writer of a replication writes a file)
+taken: true
