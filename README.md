@@ -66,3 +66,7 @@ let db = Turso.connect("file:app.db", ~replication=role)?
 tests/run.sh       # each program in tests/, then the crate's tests
 bench/write.sh     # writes per second beside SQLite
 ```
+
+## License
+
+MIT or Apache-2.0, at your choice: see `LICENSE-MIT` and `LICENSE-APACHE`.
