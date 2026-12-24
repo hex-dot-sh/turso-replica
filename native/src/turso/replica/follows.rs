@@ -432,3 +432,45 @@ fn a_replica_follows_over_tls() {
     close(w);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn files_of_any_name_are_replicated() {
+    // Turso names its log after the file without its extension: the log of
+    // `data.sqlite` is `data.db-log`.
+    for (from, to) in [
+        ("data.sqlite", "copy.sqlite3"),
+        ("plain", "other"),
+        ("a.b.c", "d.e.f"),
+    ] {
+        let dir = folder(&format!("named-{from}"));
+        let path = dir.join(from);
+        let w = writer(&path);
+        ok(&w, "create table t (x)");
+        ok(&w, "insert into t values (1)");
+        let r = replica(&dir.join(to), &w);
+        ok(&w, "insert into t values (2)");
+        ok(&w, "PRAGMA wal_checkpoint(TRUNCATE)");
+        ok(&w, "insert into t values (3)");
+        let read = || rows(&r, "select sum(x) from t");
+        let start = Instant::now();
+        while read() != "[[\"6\"]]" {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{from}: the replica reads {}",
+                read()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        close(r);
+        close(w);
+        // Started again, the writer goes on with its own log.
+        let w = writer(&path);
+        ok(&w, "insert into t values (4)");
+        let r = replica(&dir.join(to), &w);
+        caught_up(&r, &w);
+        assert_eq!(rows(&r, "select sum(x) from t"), "[[\"10\"]]", "{from}");
+        close(r);
+        close(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

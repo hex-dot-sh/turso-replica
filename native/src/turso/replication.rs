@@ -215,7 +215,9 @@ impl Log {
             p.push(end);
             PathBuf::from(p)
         };
-        let (live, dir) = (name("-log"), name("-replication"));
+        // Turso puts `.db-log` in place of the name's extension: the log of
+        // `data.sqlite` is `data.db-log`.
+        let (live, dir) = (path.with_extension("db-log"), name("-replication"));
         fs::create_dir_all(&dir)?;
         let saved = fs::read_to_string(dir.join("writer")).unwrap_or_default();
         let field = |key: &str| {
