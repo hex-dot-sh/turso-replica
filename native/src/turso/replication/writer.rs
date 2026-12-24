@@ -682,9 +682,11 @@ fn writer_process() {
     // file `stop` appears beside the database.
     let stop = Path::new(&path).with_file_name("stop");
     let mut i = 0;
-    // Not longer than 30 s, should the test that waits for it fail.
+    // Past the first checkpoint in any case: on a slow disk that takes longer
+    // than the test follows. Not longer than 30 s, should the test that
+    // waits for it fail.
     let started = Instant::now();
-    while !stop.exists() && started.elapsed() < Duration::from_secs(30) {
+    while (i < 60 || !stop.exists()) && started.elapsed() < Duration::from_secs(30) {
         many(
             &db,
             &format!(

@@ -21,7 +21,7 @@ pub let main = (_args: array<string>): result<unit, Sql.sqlError> => {
 ## Install
 
 ```sh
-hex add github.com/hex-dot-sh/turso-hex
+hex add github.com/hex-dot-sh/turso-replica
 ```
 
 The engine is built from source by `hex build`, so it needs [Rust](https://rustup.rs) and a C compiler; the first build takes a few minutes.

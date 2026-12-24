@@ -22,7 +22,7 @@
 //!   rolls it back; [`Transaction`] remembers it, refuses the statements
 //!   after it, and `finish` gives it, so `Sql.transaction` sees it whatever
 //!   the transaction's function made of it. A statement
-//!   outside a transaction waits for the others through `busy_timeout`.
+//!   outside a transaction waits for its turn.
 //! - **WAL** (`~mvcc=false`): one writer at a time, as in SQLite; writers
 //!   take turns in order on a queue of the database's, as `Sqlite`'s do,
 //!   and a transaction is `BEGIN IMMEDIATE`.
@@ -218,8 +218,8 @@ fn ended() -> Failure {
     }
 }
 
-/// How long a write waits for the others in WAL mode before it fails with
-/// SQLITE_BUSY, as `Sqlite`'s does.
+/// How long a write waits for its turn before it fails with SQLITE_BUSY, as
+/// `Sqlite`'s does.
 const WRITE_WAIT: Duration = Duration::from_secs(30);
 
 struct Shared {
@@ -231,8 +231,9 @@ struct Shared {
     /// The connections no call has.
     idle: Mutex<Vec<Connection>>,
     closed: AtomicBool,
-    /// In WAL mode, whether a connection of this database writes: writers
-    /// take turns here, in order.
+    /// Whether a connection of this database writes alone: in WAL mode any
+    /// write, in MVCC mode one outside a transaction and a migration. They
+    /// take turns here.
     writing: Mutex<bool>,
     written: Condvar,
     /// The writer of a replication: its log, and the address its
@@ -272,6 +273,13 @@ fn take_writer(shared: &Shared) -> Result<(), Failure> {
     }
     *writing = true;
     Ok(())
+}
+
+/// Whether a transaction takes the turn to write for as long as it runs:
+/// each in WAL mode, and a migration, which is `BEGIN IMMEDIATE`. In MVCC
+/// mode the others run at once.
+fn takes_turn(shared: &Shared, migration: bool) -> bool {
+    migration || !shared.mvcc
 }
 
 fn free_writer(shared: &Shared) {
@@ -314,7 +322,7 @@ impl Drop for Transaction {
                 let _ = connection.execute_batch(KEYS_ON);
             }
             give_back(&self.shared, connection);
-            if !self.shared.mvcc {
+            if takes_turn(&self.shared, self.migration) {
                 free_writer(&self.shared);
             }
         }
@@ -635,8 +643,17 @@ fn run_outside(
     sql: &str,
     params: Params,
 ) -> Result<Answer, Failure> {
-    if shared.mvcc || reads(sql) {
+    if reads(sql) {
         return run(connection, sql, params);
+    }
+    if shared.mvcc {
+        // The engine runs one write outside a transaction at a time too,
+        // and the others look again now and then for `busy_timeout`: on a
+        // slow disk one could find it busy each time, and got SQLITE_BUSY.
+        take_writer(shared)?;
+        let answer = run(connection, sql, params);
+        free_writer(shared);
+        return answer;
     }
     // In WAL mode a write takes its turn and the write lock first, as
     // `Sqlite`'s does.
@@ -1456,15 +1473,11 @@ pub fn turso_execute(
 #[export(blocking)]
 pub fn turso_execute_multiple(db: &Database, sql: String) -> Result<i64, Failure> {
     let connection = lend(&db.shared)?;
-    let done = if db.shared.mvcc {
-        connection.execute_batch(&sql).map_err(failure)
-    } else {
-        take_writer(&db.shared).and_then(|()| {
-            let done = connection.execute_batch(&sql).map_err(failure);
-            free_writer(&db.shared);
-            done
-        })
-    };
+    let done = take_writer(&db.shared).and_then(|()| {
+        let done = connection.execute_batch(&sql).map_err(failure);
+        free_writer(&db.shared);
+        done
+    });
     give_back(&db.shared, connection);
     done.map(|()| 0).map_err(|f| told(&db.shared, f))
 }
@@ -1486,7 +1499,7 @@ pub fn turso_begin_migration(db: &Database) -> Result<Transaction, Failure> {
 fn begin(db: &Database, migration: bool) -> Result<Transaction, Failure> {
     let shared = &db.shared;
     let connection = lend(shared)?;
-    if !shared.mvcc {
+    if takes_turn(shared, migration) {
         if let Err(f) = take_writer(shared) {
             give_back(shared, connection);
             return Err(f);
@@ -1502,7 +1515,7 @@ fn begin(db: &Database, migration: bool) -> Result<Transaction, Failure> {
             let _ = connection.execute_batch(KEYS_ON);
         }
         give_back(shared, connection);
-        if !shared.mvcc {
+        if takes_turn(shared, migration) {
             free_writer(shared);
         }
         return Err(told(shared, failure(e)));
@@ -1627,7 +1640,7 @@ pub fn turso_finish(tx: &Transaction, commit: i64) -> Result<i64, Failure> {
         let _ = connection.execute_batch(KEYS_ON);
     }
     give_back(&tx.shared, connection);
-    if !tx.shared.mvcc {
+    if takes_turn(&tx.shared, tx.migration) {
         free_writer(&tx.shared);
     }
     done.map(|()| 0)
@@ -1720,6 +1733,38 @@ mod tests {
         for end in ["", "-wal", "-log", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{end}", path.display()));
         }
+    }
+
+    #[test]
+    fn single_writes_take_turns_in_mvcc_mode() {
+        // While one write has the turn, another outside a transaction and a
+        // migration wait for it, rather than for the engine's
+        // `busy_timeout`; a read and a transaction go on.
+        let dir = std::env::temp_dir().join(format!("hex-turso-turn-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = open(&format!("file:{}/a.db", dir.display()), true);
+        ok(&db, "create table t (n integer)");
+        take_writer(&db.shared).unwrap_or_else(|f| panic!("{}", f.message));
+        std::thread::scope(|s| {
+            let single = s.spawn(|| ok(&db, "insert into t values (1)").changed);
+            let migration = s.spawn(|| turso_begin_migration(&db).map(|tx| turso_finish(&tx, 1)));
+            let tx = turso_begin(&db).unwrap_or_else(|f| panic!("{}", f.message));
+            let insert = "insert into t values (2)".to_string();
+            assert!(turso_tx_execute(&tx, insert, vec![], vec![], vec![]).is_ok());
+            assert!(turso_finish(&tx, 1).is_ok());
+            assert_eq!(ok(&db, "select * from t").rows.len(), 1);
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!single.is_finished() && !migration.is_finished());
+            free_writer(&db.shared);
+            assert_eq!(single.join().unwrap(), 1);
+            assert!(matches!(migration.join().unwrap(), Ok(Ok(_))));
+        });
+        assert_eq!(ok(&db, "select * from t").rows.len(), 2);
+        // Every turn was given back.
+        take_writer(&db.shared).unwrap_or_else(|f| panic!("{}", f.message));
+        free_writer(&db.shared);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

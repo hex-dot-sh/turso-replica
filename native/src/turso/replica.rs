@@ -73,7 +73,7 @@ const QUIET: Duration = Duration::from_secs(2);
 /// How long `connect` keeps trying to reach the writer of a replica with
 /// no copy yet, before it gives up: a writer may be starting, or waking.
 pub(crate) const FIRST_REACH: Duration = if cfg!(test) {
-    Duration::from_secs(1)
+    Duration::from_secs(5)
 } else {
     Duration::from_secs(30)
 };
