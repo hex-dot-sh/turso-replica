@@ -62,6 +62,8 @@ enum Params {
 /// again rather than prepare again.
 struct Connection {
     inner: Arc<turso_core::Connection>,
+    /// Which of the databases of [`Opened`] it is a connection of.
+    of: u64,
     prepared: HashMap<String, Statement>,
 }
 
@@ -222,8 +224,39 @@ fn ended() -> Failure {
 /// `Sqlite`'s does.
 const WRITE_WAIT: Duration = Duration::from_secs(30);
 
+/// The database that is open: one for as long as the program has it, but
+/// on a replica that takes a new copy, which is opened in its place.
+/// Turso knows a file by its inode, so both are open until the last
+/// connection of the old one ends, which reads what it did.
+struct Opened {
+    /// The database, and how many were open before it.
+    now: Mutex<(u64, Arc<turso_core::Database>)>,
+}
+
+impl Opened {
+    fn new(database: Arc<turso_core::Database>) -> Opened {
+        Opened {
+            now: Mutex::new((0, database)),
+        }
+    }
+
+    fn now(&self) -> std::sync::MutexGuard<'_, (u64, Arc<turso_core::Database>)> {
+        self.now.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn database(&self) -> Arc<turso_core::Database> {
+        self.now().1.clone()
+    }
+
+    /// The calls from here on are of `database`.
+    fn replace(&self, database: Arc<turso_core::Database>) {
+        let mut now = self.now();
+        *now = (now.0 + 1, database);
+    }
+}
+
 struct Shared {
-    database: Arc<turso_core::Database>,
+    opened: Arc<Opened>,
     /// MVCC (`BEGIN CONCURRENT`), or WAL with one writer at a time.
     mvcc: bool,
     /// As many connections as it keeps when no call has them.
@@ -334,8 +367,10 @@ impl Drop for Transaction {
 const KEYS_ON: &str = "PRAGMA foreign_keys = ON";
 
 fn open_connection(shared: &Shared) -> Result<Connection, Failure> {
+    let (of, database) = shared.opened.now().clone();
     let connection = Connection {
-        inner: shared.database.connect().map_err(failure)?,
+        inner: database.connect().map_err(failure)?,
+        of,
         prepared: HashMap::new(),
     };
     connection.inner.set_busy_timeout(Duration::from_secs(5));
@@ -375,6 +410,9 @@ fn lend(shared: &Shared) -> Result<Connection, Failure> {
         if shared.closed.load(Ordering::SeqCst) {
             return Err(closed());
         }
+        // Those of a replica's database before its new copy end here.
+        let now = shared.opened.now().0;
+        idle.retain(|connection| connection.of == now);
         idle.pop()
     };
     match idle {
@@ -386,7 +424,8 @@ fn lend(shared: &Shared) -> Result<Connection, Failure> {
 /// Keeps `connection` for the next call, unless as many are kept already.
 fn give_back(shared: &Shared, connection: Connection) {
     let mut idle = shared.idle.lock().unwrap_or_else(|e| e.into_inner());
-    if !shared.closed.load(Ordering::SeqCst) && idle.len() < shared.most {
+    let current = connection.of == shared.opened.now().0;
+    if current && !shared.closed.load(Ordering::SeqCst) && idle.len() < shared.most {
         idle.push(connection);
     }
 }
@@ -848,6 +887,7 @@ impl Drop for Holding {
 fn hold(database: &Arc<turso_core::Database>) -> Result<Holding, LimboError> {
     let connection = Connection {
         inner: database.connect()?,
+        of: 0,
         prepared: HashMap::new(),
     };
     connection.inner.set_busy_timeout(Duration::from_secs(30));
@@ -926,7 +966,7 @@ fn open(url: &str, mvcc: bool, role: Option<Role>) -> Result<Database, Failure> 
     }
     let database =
         open_database(&path, read_only, log.clone()).map_err(|e| not_opened(&path, e))?;
-    let mut shared = shared_of(database, mvcc, None);
+    let mut shared = shared_of(Arc::new(Opened::new(database)), mvcc, None);
     if let Some(log) = &log {
         // Marks the connections; the address is known once it serves.
         shared.writer = Some(Writer {
@@ -959,7 +999,7 @@ fn open(url: &str, mvcc: bool, role: Option<Role>) -> Result<Database, Failure> 
         }
         // Weak: the threads that serve replicas do not keep the file open
         // once the program closes the database.
-        let database = Arc::downgrade(&shared.database);
+        let database = Arc::downgrade(&shared.opened.database());
         let serving = Arc::new(Serving::new(
             log.clone(),
             wanted.token,
@@ -1017,17 +1057,13 @@ fn not_opened(path: &str, e: LimboError) -> Failure {
     }
 }
 
-fn shared_of(
-    database: Arc<turso_core::Database>,
-    mvcc: bool,
-    follow: Option<Arc<Follow>>,
-) -> Shared {
+fn shared_of(opened: Arc<Opened>, mvcc: bool, follow: Option<Arc<Follow>>) -> Shared {
     let most = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
         .clamp(2, 8);
     Shared {
-        database,
+        opened,
         mvcc,
         most,
         idle: Mutex::new(Vec::new()),
@@ -1037,6 +1073,24 @@ fn shared_of(
         writer: None,
         follow,
     }
+}
+
+/// Opens the file of a replica, in MVCC mode; `copied` is its place when it
+/// is a copy just taken, which the file is given.
+fn open_followed(
+    path: &str,
+    copied: Option<replica::Place>,
+) -> Result<Arc<turso_core::Database>, Failure> {
+    let database = open_database(path, false, None).map_err(|e| not_opened(path, e))?;
+    let setup = database.connect().map_err(failure)?;
+    setup
+        .execute("PRAGMA journal_mode = 'mvcc'")
+        .map_err(failure)?;
+    drop(setup);
+    if let Some(place) = copied {
+        replica::save_place(&database, place).map_err(failure)?;
+    }
+    Ok(database)
 }
 
 /// Opens the replica at `path`: from its place, or from a copy the
@@ -1125,16 +1179,8 @@ fn open_replica(path: &str, follow: Box<Follow>) -> Result<Database, Failure> {
             )))
         }
     };
-    let database = open_database(path, false, None).map_err(|e| not_opened(path, e))?;
-    let setup = database.connect().map_err(failure)?;
-    setup
-        .execute("PRAGMA journal_mode = 'mvcc'")
-        .map_err(failure)?;
-    drop(setup);
-    if let Some(place) = copied {
-        replica::save_place(&database, place).map_err(failure)?;
-        at = Some(place);
-    }
+    let database = open_followed(path, copied)?;
+    at = copied.or(at);
     follow.state().at = at;
     let follow: Arc<Follow> = Arc::from(follow);
     let reached = stream.is_some();
@@ -1155,7 +1201,8 @@ fn open_replica(path: &str, follow: Box<Follow>) -> Result<Database, Failure> {
         }
         _ => {}
     }
-    replica::follow(follow.clone(), database.clone(), stream)
+    let opened = Arc::new(Opened::new(database));
+    replica::follow(follow.clone(), opened.clone(), path.into(), stream)
         .map_err(|e| refused(format!("the replica of {writer} cannot follow: {e}")))?;
     if reached && !follow.wait_ready(until) {
         eprintln!(
@@ -1164,7 +1211,7 @@ fn open_replica(path: &str, follow: Box<Follow>) -> Result<Database, Failure> {
             replica::FIRST_REACH.as_secs()
         );
     }
-    let shared = shared_of(database, true, Some(follow));
+    let shared = shared_of(opened, true, Some(follow));
     let first = open_connection(&shared)?;
     shared
         .idle
@@ -1388,6 +1435,7 @@ fn status(shared: &Shared) -> Answer {
         );
     }
     if let Some(follow) = &shared.follow {
+        let ready = follow.check();
         let state = follow.state();
         let heard = state.heard.map(|t| t.elapsed().as_millis() as i64);
         let r = row(
@@ -1397,7 +1445,7 @@ fn status(shared: &Shared) -> Answer {
             state.writer_at,
             heard,
             state.stopped_because.clone(),
-            Follow::ready(&state),
+            ready && state.ready,
         );
         return texts(&columns, vec![r]);
     }
@@ -1711,6 +1759,7 @@ mod tests {
         let database = open_database(path.to_str().unwrap(), false, None).unwrap();
         let connect = || Connection {
             inner: database.connect().unwrap(),
+            of: 0,
             prepared: HashMap::new(),
         };
         let (a, b) = (connect(), connect());

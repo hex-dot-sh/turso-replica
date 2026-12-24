@@ -50,12 +50,12 @@ let db = Turso.connect("file:app.db", ~replication=role)?
 ```
 
 - **The writer** sends a transaction after it is safe in its own file, and does not wait for replicas. A commit that no replica has yet is lost if the writer's file is. It keeps up to `keep` bytes (64 MB) of the log it sent, in `app.db-replication/`, for replicas that come back.
-- **A replica** applies whole transactions in the writer's order. A new one first takes a copy of the database, inside `connect`, which returns once the replica is as far as its writer. While the writer is away it answers from what it has and tries again.
+- **A replica** applies whole transactions in the writer's order. A new one first takes a copy of the database, inside `connect`, which returns once the replica is as far as its writer. One that falls further behind than the writer keeps, as on a machine suspended for long, takes a new copy while it runs, and answers from the old rows until then. While the writer is away it answers from what it has and tries again.
 - **A write on a replica** fails with `SQLITE_READONLY`, and the message names the writer. Sending the request on is up to the program.
 - **`token`** is a secret both sides are given. It is proved without being sent.
 - **TLS.** The writer takes `tls: {cert, key}` as PEM texts, and a replica `tls: {ca?, servername?}`. Without it rows cross the network as they are: use that on a private network only.
 - **Reading your own write.** `Turso.position(db)` on the writer says how far it is, `Turso.Position.toString` puts it in a cookie or a header, and `Turso.waitFor(db, position, ~ms=5000)` on a replica waits until it is that far.
-- **Health.** `Turso.replication(db)` gives the role, whether a replica is connected and ready, how long ago it heard the writer, and why it stopped if it did.
+- **Health.** `Turso.replication(db)` gives the role, whether a replica is connected and ready, how long ago it heard the writer, and why it stopped if it did. `ready` is asked of the writer each time, so it is right on a machine just woken from a suspend; it takes up to a second when the replica is behind.
 - **Migrations** run on the writer. `Query.migrate` on a replica waits for them.
 - **Another writer** is made by hand: stop the writer, start a replica as `Turso.Writer`, and start the others with its address. Nothing stops two writers from running at once.
 - The writer and its replicas must be built with the same version of this package.

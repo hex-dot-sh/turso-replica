@@ -328,7 +328,7 @@ pub type role = Writing | Following
 pub type replicaAt = {address: string, position: position}
 
 /**
-A replication as `replication` gives it: the role, the position, the writer's address (the address the writer listens at, on the writer), whether the replica is connected, whether it is ready (connected and as far as its writer; the writer always is), the writer's last known position and how long ago it was heard, on the writer the replicas connected, and on a replica that stopped following, why. A health check of a replica answers with `ready`, so that traffic goes elsewhere while it is not.
+A replication as `replication` gives it: the role, the position, the writer's address (the address the writer listens at, on the writer), whether the replica is connected, whether it is ready (connected and as far as its writer is when asked; the writer always is), the writer's last known position and how long ago it was heard, on the writer the replicas connected, and on a replica that stopped following, why. A health check of a replica answers with `ready`, so that traffic goes elsewhere while it is not.
 */
 pub type status = {
   role: role,
@@ -343,7 +343,7 @@ pub type status = {
 }
 
 /**
-`replication(db)` is `None` for a database opened without `~replication`, and otherwise its `status`.
+`replication(db)` is `None` for a database opened without `~replication`, and otherwise its `status`. A replica asks its writer where it is each time, which takes up to a second when the replica is behind or the writer does not answer.
 
 ## Examples
 

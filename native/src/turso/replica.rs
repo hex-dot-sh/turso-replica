@@ -10,8 +10,14 @@
 //! - **A copy.** Inside `connect`, a replica with no place, or with one the
 //!   writer no longer has (another writer's, or past what it keeps), is
 //!   sent a copy of the writer's database, which replaces its file before
-//!   Turso opens it. Once it follows, a replica is never given a copy: one
-//!   that falls behind what the writer keeps stops, and says why.
+//!   Turso opens it. One that falls behind what the writer keeps while it
+//!   follows, as on a machine suspended for long, is sent one too: its
+//!   database is opened beside the old one, which answers reads until then,
+//!   and the calls after it are of the new one.
+//! - **Ready.** Whether it is as far as its writer is asked of the writer
+//!   each time, on a connection of its own ([`Follow::check`]): a machine
+//!   woken from a suspend has its old connection and its old clock, and
+//!   nothing on it says that time has passed.
 //! - **Applying.** Each message of frames is whole transactions, as many as
 //!   were waiting (up to a megabyte): it is decoded by
 //!   `turso_sync_engine` and applied as SQL through its replay session, on
@@ -50,6 +56,7 @@ use turso_sync_engine::types::{Coro, DatabaseTapeOperation};
 use super::replication::{
     greet, greeted, hex, proof, proves, receive, send, settled, Message, Stream, HEADER,
 };
+use super::Opened;
 
 /// Where a replica is: the writer's id, a generation of its log, and an
 /// offset in it.
@@ -70,6 +77,9 @@ pub(crate) const SILENT: Duration = Duration::from_secs(3);
 /// How long `waitFor` lets a writer be silent before it asks for a new
 /// connection at once, not waiting for [`SILENT`].
 const QUIET: Duration = Duration::from_secs(2);
+/// How long a replica asked whether it is ready takes to find out, at most:
+/// to ask its writer where it is, and to get there.
+const CHECK: Duration = Duration::from_secs(1);
 /// How long `connect` keeps trying to reach the writer of a replica with
 /// no copy yet, before it gives up: a writer may be starting, or waking.
 pub(crate) const FIRST_REACH: Duration = if cfg!(test) {
@@ -186,11 +196,37 @@ impl Follow {
     /// Connects to the writer, proves the token and says where the replica
     /// is: the connection, and the writer's id.
     pub(crate) fn reach(&self, at: Option<Place>) -> io::Result<(Box<dyn Stream>, [u8; 16])> {
+        let tcp = self.dial(Duration::from_secs(5), SILENT, Duration::from_secs(30))?;
+        *self.socket.lock().unwrap_or_else(|e| e.into_inner()) = Some(tcp.try_clone()?);
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "closed"));
+        }
+        let (mut stream, writer) = self.introduce(tcp)?;
+        send(&mut stream, &Message::From(at))?;
+        Ok((stream, writer))
+    }
+
+    /// Asks the writer where it is, on a connection of its own.
+    fn ask(&self) -> io::Result<Place> {
+        let (mut stream, writer) = self.introduce(self.dial(CHECK, CHECK, CHECK)?)?;
+        send(&mut stream, &Message::Where)?;
+        match receive(&mut stream)? {
+            Message::At { generation, offset } => Ok((writer, generation, settled(offset))),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the writer answered where it is with {other:?}"),
+            )),
+        }
+    }
+
+    /// A connection to the writer's address, waiting so long for each of
+    /// its steps.
+    fn dial(&self, connect: Duration, read: Duration, write: Duration) -> io::Result<TcpStream> {
         let addresses: Vec<_> = self.writer.to_socket_addrs()?.collect();
         let mut last = io::Error::new(io::ErrorKind::NotFound, "the address names no host");
         let mut tcp = None;
         for address in addresses {
-            match TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
+            match TcpStream::connect_timeout(&address, connect) {
                 Ok(stream) => {
                     tcp = Some(stream);
                     break;
@@ -200,12 +236,14 @@ impl Follow {
         }
         let tcp = tcp.ok_or(last)?;
         tcp.set_nodelay(true)?;
-        tcp.set_read_timeout(Some(SILENT))?;
-        tcp.set_write_timeout(Some(Duration::from_secs(30)))?;
-        *self.socket.lock().unwrap_or_else(|e| e.into_inner()) = Some(tcp.try_clone()?);
-        if self.stopped.load(Ordering::SeqCst) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "closed"));
-        }
+        tcp.set_read_timeout(Some(read))?;
+        tcp.set_write_timeout(Some(write))?;
+        Ok(tcp)
+    }
+
+    /// The greeting and the proofs, with TLS if any: the connection, and
+    /// the writer's id.
+    fn introduce(&self, tcp: TcpStream) -> io::Result<(Box<dyn Stream>, [u8; 16])> {
         let mut stream: Box<dyn Stream> = match &self.tls {
             Some(trust) => {
                 let connection =
@@ -229,7 +267,6 @@ impl Follow {
                         "the writer did not prove the token",
                     ));
                 }
-                send(&mut stream, &Message::From(at))?;
                 Ok((stream, writer))
             }
             Message::Refused(why) => Err(io::Error::new(io::ErrorKind::PermissionDenied, why)),
@@ -289,6 +326,36 @@ impl Follow {
     /// time since it heard its writer says it is not ready.
     pub(crate) fn ready(state: &FollowState) -> bool {
         state.ready && state.heard.is_some_and(|t| t.elapsed() < SILENT)
+    }
+
+    /// Whether the replica is ready, asked of its writer: it is as far as
+    /// the writer was when asked, or gets there within [`CHECK`]. What the
+    /// replica heard before says nothing on a machine just woken from a
+    /// suspend, whose clock stood still too.
+    pub(crate) fn check(&self) -> bool {
+        if !Follow::ready(&self.state()) {
+            return false;
+        }
+        let until = Instant::now() + CHECK;
+        let Ok((writer, generation, offset)) = self.ask() else {
+            return false;
+        };
+        loop {
+            let there = self
+                .position()
+                .is_some_and(|(w, g, o)| w == writer && (g, o) >= (generation, offset));
+            let left = until.saturating_duration_since(Instant::now());
+            if there || left.is_zero() {
+                return there;
+            }
+            let state = self.state();
+            if !state.connected {
+                return false;
+            }
+            let _ = self
+                .changed
+                .wait_timeout(state, left.min(Duration::from_millis(20)));
+        }
     }
 
     /// Waits until the replica is ready, or `until`: whether it is.
@@ -434,8 +501,10 @@ pub(crate) fn read_place(
 }
 
 /// Takes a copy the writer sends after `Copy`, into the files of `path`:
-/// `app.db` and `app.db-wal` are replaced, and the log of the file there
-/// before is removed. No database is open on them meanwhile.
+/// once it is here whole, `app.db` and `app.db-wal` are replaced, and the
+/// log of the file there before is removed. A database open on the old
+/// files keeps them, without their names. Should the program stop in
+/// between, `app.db` is missing, or has no place, and a copy is taken again.
 pub(crate) fn take_copy(
     stream: &mut Box<dyn Stream>,
     path: &Path,
@@ -447,7 +516,33 @@ pub(crate) fn take_copy(
         p.push(end);
         PathBuf::from(p)
     };
-    for (len, file) in [(database, name(".copy")), (wal, name("-wal.copy"))] {
+    let received = receive_copy(
+        stream,
+        [(database, name(".copy")), (wal, name("-wal.copy"))],
+    );
+    if let Err(e) = received {
+        let _ = fs::remove_file(name(".copy"));
+        let _ = fs::remove_file(name("-wal.copy"));
+        return Err(e);
+    }
+    // Turso puts `.db-log` in place of the name's extension.
+    for old in [
+        path.with_extension("db-log"),
+        name("-log"),
+        name("-wal"),
+        name(""),
+    ] {
+        match fs::remove_file(old) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    fs::rename(name("-wal.copy"), name("-wal"))?;
+    fs::rename(name(".copy"), path)
+}
+
+fn receive_copy(stream: &mut Box<dyn Stream>, files: [(u64, PathBuf); 2]) -> io::Result<()> {
+    for (len, file) in files {
         let mut out = fs::File::create(&file)?;
         let mut got = 0u64;
         while got < len {
@@ -462,14 +557,30 @@ pub(crate) fn take_copy(
         }
         out.sync_all()?;
     }
-    for end in ["-log", "-wal", ""] {
-        match fs::remove_file(name(end)) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-    }
-    fs::rename(name("-wal.copy"), name("-wal"))?;
-    fs::rename(name(".copy"), path)
+    Ok(())
+}
+
+/// Takes the copy the writer sends a replica that follows, and opens it in
+/// place of the database before it.
+fn renew(
+    follow: &Follow,
+    opened: &Opened,
+    path: &str,
+    stream: &mut Box<dyn Stream>,
+    (generation, database, wal): (u64, u64, u64),
+) -> Result<(), String> {
+    let Some((writer, _, _)) = follow.state().at else {
+        return Err("a copy came before the replica had a place".into());
+    };
+    take_copy(stream, Path::new(path), database, wal).map_err(|e| e.to_string())?;
+    let place = (writer, generation, 0);
+    let database = super::open_followed(path, Some(place)).map_err(|f| f.message)?;
+    // The database first, then the place: whoever waited for a place reads
+    // it.
+    opened.replace(database);
+    (follow.tables.lock().unwrap_or_else(|e| e.into_inner())).clear();
+    follow.state().at = Some(place);
+    Ok(())
 }
 
 /// Whether frames from `(generation, start)` go on from `at`.
@@ -578,16 +689,17 @@ pub(crate) fn apply(
 /// `stream` is the connection `connect` made, if it reached the writer.
 pub(crate) fn follow(
     follow: Arc<Follow>,
-    database: Arc<turso_core::Database>,
+    opened: Arc<Opened>,
+    path: String,
     stream: Option<Box<dyn Stream>>,
 ) -> io::Result<()> {
     std::thread::Builder::new()
         .name("hex-turso-follow".into())
-        .spawn(move || run(&follow, &database, stream))?;
+        .spawn(move || run(&follow, &opened, &path, stream))?;
     Ok(())
 }
 
-fn run(follow: &Follow, database: &Arc<turso_core::Database>, mut stream: Option<Box<dyn Stream>>) {
+fn run(follow: &Follow, opened: &Opened, path: &str, mut stream: Option<Box<dyn Stream>>) {
     let mut wait = SHORTEST;
     loop {
         if follow.stopped.load(Ordering::SeqCst) {
@@ -620,7 +732,6 @@ fn run(follow: &Follow, database: &Arc<turso_core::Database>, mut stream: Option
                         return;
                     }
                     stream = Some(reached);
-                    wait = SHORTEST;
                     follow.heard(None);
                 }
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
@@ -637,8 +748,11 @@ fn run(follow: &Follow, database: &Arc<turso_core::Database>, mut stream: Option
                 start,
                 seed,
                 bytes,
-            }) => match apply(follow, database, generation, start, seed, &bytes) {
-                Ok(()) => follow.heard(None),
+            }) => match apply(follow, &opened.database(), generation, start, seed, &bytes) {
+                Ok(()) => {
+                    wait = SHORTEST;
+                    follow.heard(None)
+                }
                 Err(e) => {
                     if !follow.stopped.load(Ordering::SeqCst) {
                         eprintln!("hex: the replica of {} cannot apply: {e}", follow.writer);
@@ -648,21 +762,49 @@ fn run(follow: &Follow, database: &Arc<turso_core::Database>, mut stream: Option
                 }
             },
             Ok(Message::At { generation, offset }) => {
+                wait = SHORTEST;
                 follow.heard(Some((generation, settled(offset))))
             }
             Ok(Message::Refused(why)) => {
                 stop_following(follow, why);
                 return;
             }
-            // Once it follows, a replica takes no copy.
-            Ok(Message::Copy { .. }) => {
-                stop_following(
-                    follow,
-                    "the writer no longer keeps this replica's place in its log; \
-                     the replica takes a new copy when it starts again"
-                        .into(),
+            // Behind what the writer keeps.
+            Ok(Message::Copy {
+                generation,
+                database,
+                wal,
+            }) => {
+                follow.state().ready = false;
+                eprintln!(
+                    "hex: the replica of {} is behind what its writer keeps of its log, and \
+                     takes a new copy of the database",
+                    follow.writer
                 );
-                return;
+                match renew(
+                    follow,
+                    opened,
+                    path,
+                    connection,
+                    (generation, database, wal),
+                ) {
+                    Ok(()) => {
+                        wait = SHORTEST;
+                        follow.heard(None)
+                    }
+                    Err(e) => {
+                        if !follow.stopped.load(Ordering::SeqCst) {
+                            eprintln!(
+                                "hex: the replica of {} cannot take a copy: {e}; trying again",
+                                follow.writer
+                            );
+                        }
+                        // Longer each time: a copy may be large.
+                        wait = (wait * 2).min(LONGEST);
+                        stream = None;
+                        follow.lost();
+                    }
+                }
             }
             Ok(_) | Err(_) => {
                 stream = None;

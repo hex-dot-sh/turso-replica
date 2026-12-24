@@ -1,6 +1,6 @@
 //! Tests of positions, status and failures: `waitFor` after a write,
 //! a writer that goes away and comes back, one killed with `kill -9` in a
-//! process of its own, a replica behind what its writer keeps, another
+//! process of its own, a replica behind what its writer keeps or just woken, another
 //! writer at the same address, and frames that are cut short or wrong.
 
 use std::net::TcpListener;
@@ -11,7 +11,10 @@ use super::follows::{
     address, caught_up, close, folder, many, ok, replica, replica_of, rows, show, writer,
 };
 use crate::turso::replication::{Log, Piece};
-use crate::turso::{turso_execute, turso_open_writer, Database};
+use crate::turso::{
+    turso_begin, turso_execute, turso_finish, turso_open_writer, turso_tx_execute, Database,
+    Transaction,
+};
 use crate::values::{Answer, Failure, Value};
 
 /// A port no one listens at, now.
@@ -169,7 +172,7 @@ fn a_replica_goes_on_when_its_writer_comes_back() {
 }
 
 #[test]
-fn a_replica_behind_what_its_writer_keeps_stops() {
+fn a_replica_behind_what_its_writer_keeps_takes_a_copy() {
     let dir = folder("behind");
     let listen = format!("127.0.0.1:{}", free_port());
     let path = dir.join("app.db");
@@ -184,20 +187,146 @@ fn a_replica_behind_what_its_writer_keeps_stops() {
     let elsewhere = format!("127.0.0.1:{}", free_port());
     let w = writer_at(&path, &elsewhere, 0);
     ok(&w, "insert into t values (2)");
+    ok(&w, "create table u (y)");
     ok(&w, "PRAGMA wal_checkpoint(TRUNCATE)");
     ok(&w, "insert into t values (3)");
     close(w);
-    // Back at its address: the replica's place is gone, and it stops.
+    // A transaction of the program's that reads before the copy and after.
+    let before = turso_begin(&r).unwrap_or_else(|f| panic!("{}", f.message));
+    let count = |tx: &Transaction| {
+        let sql = "select count(*) from t".into();
+        let answer = turso_tx_execute(tx, sql, vec![], vec![], vec![])
+            .unwrap_or_else(|f| panic!("{}", f.message));
+        show(&answer.rows[0][0])
+    };
+    assert_eq!(count(&before), "1");
+    // Back at its address: the replica's place is gone, and it takes a copy
+    // without the program starting again.
     let w = writer_at(&path, &listen, 0);
-    waits_until("the replica stops", || status(&r, "stopped") != "null");
-    let why = status(&r, "stopped");
-    assert!(why.contains("takes a new copy"), "{why}");
-    assert_eq!(rows(&r, "select count(*) from t"), "[[\"1\"]]");
+    wait_for(&r, &position(&w), 15000).unwrap_or_else(|f| panic!("{}", f.message));
+    assert_eq!(rows(&r, "select sum(x) from t"), "[[\"6\"]]");
+    assert_eq!(rows(&r, "select count(*) from u"), "[[\"0\"]]");
+    assert_eq!(status(&r, "stopped"), "null");
+    waits_until("ready again", || status(&r, "ready") == "1");
+    // The transaction goes on with the database it began in.
+    assert_eq!(count(&before), "1");
+    turso_finish(&before, 1).unwrap_or_else(|f| panic!("{}", f.message));
+    // It follows on from the copy, still refuses writes, and leaves no
+    // file of the copy's behind.
+    ok(&w, "insert into t values (4)");
+    ok(&w, "insert into u values (5)");
+    wait_for(&r, &position(&w), 5000).unwrap_or_else(|f| panic!("{}", f.message));
+    assert_eq!(
+        rows(&r, "select sum(x), (select y from u) from t"),
+        "[[\"10\", \"5\"]]"
+    );
+    let refused = run(&r, "insert into t values (0)", vec![]).err().unwrap();
+    assert_eq!(refused.code, "SQLITE_READONLY");
+    assert!(!dir.join("replica.db.copy").exists());
+    assert!(!dir.join("replica.db-wal.copy").exists());
     close(r);
-    // Started again, it takes a copy.
+    // Its place is in the new file: started again, it goes on from there.
+    ok(&w, "insert into t values (6)");
     let r = replica(&dir.join("replica.db"), &w);
     caught_up(&r, &w);
-    assert_eq!(rows(&r, "select sum(x) from t"), "[[\"6\"]]");
+    assert_eq!(rows(&r, "select sum(x) from t"), "[[\"16\"]]");
+    close(r);
+    close(w);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reads_go_on_while_a_replica_takes_copies() {
+    // Readers on every side while the replica falls behind again and again:
+    // none fails, and each sees whole transactions of one database.
+    let dir = folder("copies");
+    let listen = format!("127.0.0.1:{}", free_port());
+    let path = dir.join("app.db");
+    let first = writer_at(&path, &listen, 0);
+    ok(&first, "create table t (x)");
+    ok(&first, "insert into t values (0), (0)");
+    let r = replica(&dir.join("replica.db"), &first);
+    caught_up(&r, &first);
+    let mut w = Some(first);
+    let started = Instant::now();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::SeqCst)
+                    && started.elapsed() < Duration::from_secs(90)
+                {
+                    let n = got(&r, "select count(*) from t");
+                    let Value::Int(n) = n.rows[0][0] else {
+                        panic!("no count")
+                    };
+                    assert!(n % 2 == 0, "half a transaction: {n}");
+                }
+            });
+        }
+        for round in 1..=4 {
+            if let Some(w) = w.take() {
+                close(w);
+            }
+            let elsewhere = format!("127.0.0.1:{}", free_port());
+            let hidden = writer_at(&path, &elsewhere, 0);
+            ok(&hidden, "insert into t values (1), (1)");
+            ok(&hidden, "PRAGMA wal_checkpoint(TRUNCATE)");
+            ok(&hidden, "insert into t values (2), (2)");
+            close(hidden);
+            let back = writer_at(&path, &listen, 0);
+            let caught = wait_for(&r, &position(&back), 15000);
+            w = Some(back);
+            if caught.is_err() || round == 4 {
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            caught.unwrap_or_else(|f| panic!("{}", f.message));
+            assert_eq!(
+                rows(&r, "select count(*) from t"),
+                format!("[[\"{}\"]]", 2 + 4 * round)
+            );
+        }
+    });
+    close(r);
+    if let Some(w) = w.take() {
+        close(w);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_replica_just_woken_is_not_ready_until_it_is_as_far() {
+    // A machine woken from a suspend: the old connection says nothing, and
+    // by the replica's clock the writer spoke a moment ago.
+    let dir = folder("woken");
+    let w = writer(&dir.join("app.db"));
+    ok(&w, "create table t (x)");
+    let relay = Relay::to(address(&w));
+    let r =
+        replica_of(&dir.join("replica.db"), &relay.at).unwrap_or_else(|f| panic!("{}", f.message));
+    caught_up(&r, &w);
+    assert_eq!(status(&r, "ready"), "1");
+    relay.freeze();
+    ok(&w, "insert into t values (1)");
+    let start = Instant::now();
+    let ready = status(&r, "ready");
+    let count = rows(&r, "select count(*) from t");
+    assert!(
+        ready == "0" || count == "[[\"1\"]]",
+        "ready with {count} of 1 row"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+    waits_until("ready again", || status(&r, "ready") == "1");
+    assert_eq!(rows(&r, "select count(*) from t"), "[[\"1\"]]");
+    // Writes that go on do not make a replica that keeps up unready.
+    for i in 0..50 {
+        ok(&w, &format!("insert into t values ({i})"));
+        assert_eq!(status(&r, "ready"), "1", "after {i}");
+    }
     close(r);
     close(w);
     let _ = std::fs::remove_dir_all(&dir);
@@ -255,7 +384,7 @@ fn frames_cut_short_or_wrong_are_not_applied() {
     else {
         panic!("no frames");
     };
-    let database = r.shared.database.clone();
+    let database = r.shared.opened.database();
     let apply = |bytes: &[u8]| super::apply(&follow, &database, generation, start, seed, bytes);
     // A byte changed in the row: the checksum is wrong.
     let mut wrong = bytes.clone();

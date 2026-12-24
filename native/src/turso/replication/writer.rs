@@ -205,7 +205,7 @@ fn a_transaction_holds_off_checkpoints() {
     ok(&db, "create table t (x)");
     ok(&db, "insert into t values (1)");
     let before = log.position();
-    let held = hold(&db.shared.database).unwrap();
+    let held = hold(&db.shared.opened.database()).unwrap();
     let checkpoint = turso_execute(
         &db,
         "PRAGMA wal_checkpoint(TRUNCATE)".into(),
@@ -395,6 +395,7 @@ impl Replica {
         let database = self.database.clone().unwrap();
         let mut connection = Connection {
             inner: database.connect().unwrap(),
+            of: 0,
             prepared: Default::default(),
         };
         let answer = run(&mut connection, sql, Params::Positional(vec![]))

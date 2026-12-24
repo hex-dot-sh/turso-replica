@@ -24,6 +24,10 @@
 //!   checkpoint): an MVCC transaction holds off every checkpoint while it
 //!   is open, so the file read inside one is the database at the start of
 //!   the generation that runs, and the replica goes on from its start.
+//!   The same goes for one that fell behind while it followed.
+//! - **A question.** A replica that is asked whether it is ready asks the
+//!   writer where it is ([`Message::Where`]), on a connection of its own
+//!   that ends with the answer.
 //! - **The connection.** One thread accepts on `listen`, and one serves
 //!   each replica, with blocking sockets. Both sides prove they
 //!   know `token` with an HMAC of two fresh nonces, without sending it;
@@ -774,7 +778,7 @@ pub(crate) const GREETING: &[u8; 8] = b"HEXTURSO";
 /// The version of the wire, and so of what crosses it: Turso's log, whose
 /// format the writer and its replicas share only when built with the same
 /// version of Hex.
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 /// The largest message a side reads, other than a copy's pieces.
 const MOST: u32 = 64 << 20;
 
@@ -792,6 +796,9 @@ pub(crate) enum Message {
     Refused(String),
     /// Replica: where it is, if anywhere.
     From(Option<([u8; 16], u64, u64)>),
+    /// Replica, in place of `From`: where the writer is, answered with
+    /// one `At`, which ends the connection.
+    Where,
     /// Writer: a copy of the database at the start of `generation`, its
     /// `app.db` and `app.db-wal`, follows in [`Message::Piece`]s.
     Copy {
@@ -840,6 +847,7 @@ impl Message {
                 }
                 b'f'
             }
+            Message::Where => b'q',
             Message::Copy {
                 generation,
                 database,
@@ -893,6 +901,7 @@ impl Message {
             b'r' => Message::Refused(String::from_utf8_lossy(&body).into_owned()),
             b'f' if body.is_empty() => Message::From(None),
             b'f' if body.len() == 32 => Message::From(Some((id(0)?, n(16)?, n(24)?))),
+            b'q' if body.is_empty() => Message::Where,
             b'c' if body.len() == 24 => Message::Copy {
                 generation: n(0)?,
                 database: n(8)?,
@@ -1179,11 +1188,19 @@ fn serve_one(tcp: TcpStream, serving: &Serving) -> io::Result<()> {
             writer: log.id,
         },
     )?;
-    let Message::From(from) = receive(&mut stream)? else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "a replica did not say where it is",
-        ));
+    let from = match receive(&mut stream)? {
+        Message::From(from) => from,
+        Message::Where => {
+            let (generation, offset) = log.position();
+            let offset = settled(offset);
+            return send(&mut stream, &Message::At { generation, offset });
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a replica did not say where it is",
+            ))
+        }
     };
     tcp.set_read_timeout(None)?;
     let mut at = match from {
@@ -1193,10 +1210,6 @@ fn serve_one(tcp: TcpStream, serving: &Serving) -> io::Result<()> {
     let number = CONNECTIONS.fetch_add(1, Ordering::SeqCst);
     (serving.replicas.lock().unwrap_or_else(|e| e.into_inner())).insert(number, (peer, at));
     let _connected = Connected { serving, number };
-    // Whether the replica follows: once it has been sent something, a
-    // position the writer no longer has ends the connection rather than
-    // sending a copy.
-    let mut following = false;
     // The last place the replica was told it has everything up to.
     let mut told: Option<(u64, u64)> = None;
     loop {
@@ -1210,7 +1223,6 @@ fn serve_one(tcp: TcpStream, serving: &Serving) -> io::Result<()> {
         let Some((generation, offset)) = at else {
             at = Some(send_copy(&mut stream, serving)?);
             serving.note(number, at);
-            following = true;
             continue;
         };
         match log.read(generation, offset)? {
@@ -1232,7 +1244,6 @@ fn serve_one(tcp: TcpStream, serving: &Serving) -> io::Result<()> {
                 )?;
                 at = Some((generation, end));
                 serving.note(number, at);
-                following = true;
             }
             // A generation ended: the replica has it all, and is told at
             // once, so that it is as far as the writer.
@@ -1248,7 +1259,6 @@ fn serve_one(tcp: TcpStream, serving: &Serving) -> io::Result<()> {
                 )?;
             }
             Piece::Wait => {
-                following = true;
                 // Caught up: said at once, not at the next beat, so that a
                 // replica is ready even while the writer is busy.
                 let here = (generation, settled(offset));
@@ -1270,17 +1280,8 @@ fn serve_one(tcp: TcpStream, serving: &Serving) -> io::Result<()> {
                     send(&mut stream, &Message::At { generation, offset })?;
                 }
             }
-            // Behind what the writer keeps: a replica that connects is
-            // given a copy; one that falls behind while it follows stops
-            //, which it learns here.
-            Piece::Gone if following => {
-                let why = format!(
-                    "the writer no longer keeps generation {generation} of its log; \
-                     the replica takes a new copy when it starts again"
-                );
-                send(&mut stream, &Message::Refused(why))?;
-                return Ok(());
-            }
+            // Behind what the writer keeps, when it connects or while it
+            // follows: a copy.
             Piece::Gone => at = None,
         }
     }
@@ -1374,6 +1375,7 @@ mod wire {
             Message::Refused("no".into()),
             Message::From(None),
             Message::From(Some(([3; 16], 4, 5))),
+            Message::Where,
             Message::Copy {
                 generation: 6,
                 database: 7,
