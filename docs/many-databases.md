@@ -194,9 +194,9 @@ diikuti punya nomor aliran, supaya namanya tidak dikirim berulang.
 
 **Adil antar tenant.** Setiap commit menandai databasenya di antrean koneksi.
 Pengirim bergiliran, satu potongan per database. Setiap database boleh punya
-paling banyak 4 MB yang belum di-`Took`, dan satu potongan paling besar 256 KB
-(1 MB kalau hanya ada satu aliran). Usulan awalnya 1 MB; 4 MB dipilih supaya
-jarak jauh tidak membatasi salinan (1 MB per bolak-balik 50 ms hanya 20 MB/s). Jadi salinan 1 GB milik satu tenant,
+paling banyak 1 MB yang belum di-`Took`, dan satu potongan paling besar 256 KB.
+Kalau koneksi itu hanya punya satu aliran, batasnya 4 MB dan 1 MB, karena tidak
+ada yang menunggu. Jadi salinan 1 GB milik satu tenant,
 atau satu database yang lambat diterapkan, tidak menahan yang lain.
 
 **`ready`.** `Where` dikirim lewat koneksi yang sama dengan nomor tanya, dan
@@ -273,7 +273,7 @@ Setiap tahap bisa digabung sendiri dan punya test.
    sendiri untuk aplikasi satu mesin. Daftar `removed` dan id folder baru
    dibuat di tahap 2, karena hanya replica yang membutuhkannya.
 2. **Protokol versi 3 dan writer.** Selesai: satu port, koneksi bersama,
-   giliran, batas 4 MB, mesin terpisah dari log, daftar `removed` dan id folder
+   giliran, batas 1 MB, mesin terpisah dari log, daftar `removed` dan id folder
    (`native/src/turso/hub.rs`). `Turso.connect` memakai protokol yang sama
    dengan satu aliran. Selama replica folder belum ada, yang menguji writer
    folder adalah replica buatan test.

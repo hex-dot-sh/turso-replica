@@ -36,10 +36,12 @@ use super::replication::{
 };
 
 /// The bytes of a stream that may be under way: sent, and not yet dealt
-/// with by the replica. A replica far away gets this much each round trip.
-pub(crate) const WINDOW: u64 = 4 << 20;
-/// What a message holds at most when its connection has one stream, with
-/// nobody to wait for it.
+/// with by the replica. A replica far away gets this much each round trip,
+/// and what another stream is sent arrives after it.
+pub(crate) const WINDOW: u64 = 1 << 20;
+/// The same, and what a message holds at most, when its connection has one
+/// stream, with nobody to wait for it.
+const WINDOW_ALONE: u64 = 4 << 20;
 const ALONE: usize = 1 << 20;
 /// How long a connection is silent at most, so that a replica knows the
 /// writer is there.
@@ -389,11 +391,12 @@ impl Link {
                 }
                 Message::Where { name } => state.orders.push_back(Order::Where(stream, name)),
                 Message::Took(bytes) => {
+                    let window = state.window();
                     let Some(seen) = state.streams.get_mut(&stream) else {
                         continue;
                     };
                     seen.under_way = seen.under_way.saturating_sub(bytes);
-                    if !seen.full || seen.under_way >= WINDOW {
+                    if !seen.full || seen.under_way >= window {
                         continue;
                     }
                     seen.full = false;
@@ -410,6 +413,14 @@ impl Link {
 }
 
 impl State {
+    fn window(&self) -> u64 {
+        if self.streams.len() == 1 {
+            WINDOW_ALONE
+        } else {
+            WINDOW
+        }
+    }
+
     /// Whether `stream` was put in the queue, where it was not yet.
     fn queue(&mut self, stream: u32) -> bool {
         match self.streams.get_mut(&stream) {
@@ -557,11 +568,12 @@ impl<'a> Sender<'a> {
                 return Work::Order(order);
             }
             if let Some(stream) = state.queue.pop_front() {
+                let window = state.window();
                 let Some(seen) = state.streams.get_mut(&stream) else {
                     continue;
                 };
                 seen.queued = false;
-                return Work::Turn(stream, seen.under_way < WINDOW);
+                return Work::Turn(stream, seen.under_way < window);
             }
             if state.finishing && self.streams.is_empty() {
                 return Work::Done;
@@ -695,9 +707,10 @@ impl<'a> Sender<'a> {
             After::Still => {}
             After::Full => {
                 let mut state = self.link.state();
+                let window = state.window();
                 if let Some(seen) = state.streams.get_mut(&stream) {
                     // Dealt with since this turn began, or from now on.
-                    seen.full = seen.under_way >= WINDOW;
+                    seen.full = seen.under_way >= window;
                     if !seen.full {
                         state.queue(stream);
                     }
