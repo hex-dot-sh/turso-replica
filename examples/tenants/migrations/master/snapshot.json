@@ -1,0 +1,35 @@
+{
+  "dialect": "sqlite",
+  "hexSnapshot": 1,
+  "schema": "master",
+  "tables": [
+    {
+      "columns": [
+        {
+          "checks": [],
+          "default": null,
+          "identity": false,
+          "name": "name",
+          "nullable": false,
+          "primary": true,
+          "references": null,
+          "type": "text",
+          "unique": false
+        },
+        {
+          "checks": [],
+          "default": null,
+          "identity": false,
+          "name": "company",
+          "nullable": false,
+          "primary": false,
+          "references": null,
+          "type": "text",
+          "unique": false
+        }
+      ],
+      "indexes": [],
+      "name": "tenants"
+    }
+  ]
+}

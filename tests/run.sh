@@ -61,6 +61,56 @@ same "a replica follows its writer" "$here/replicated/expected.txt" "$work/out"
 "$here/databases/databases" "$work/tenants" >"$work/out" 2>&1
 same "many databases in a folder" "$here/databases/expected.txt" "$work/out"
 
+# examples/tenants: a writer and a replica, two programs. Prints the status
+# and the body of each answer.
+tenants() {
+    local web=$((20000 + RANDOM % 20000)) token="Authorization: Bearer admins-secret"
+    local jar=$work/jar
+    export TOKEN=both-sides-know ADMIN_TOKEN=admins-secret PRIMARY_REGION=sin
+    export REPLICATION_PORT=$((web + 10))
+    ask() { printf '%s\n' "$1"; curl -s -m 10 -w '  %{http_code}\n' "${@:2}"; }
+    of() { ask "$1" -H "Host: $2.example.com" "${@:3}"; }
+    up() { for _ in $(seq 200); do curl -s -m 2 "$1/health" >/dev/null && return; sleep 0.05; done; echo "$1 is not up"; }
+    local w=http://127.0.0.1:$web r=http://127.0.0.1:$((web + 1))
+    PORT=$web DATA=$work/w "$here/../examples/tenants/tenants" >"$work/w.log" 2>&1 &
+    local writer=$!
+    up "$w"
+    PORT=$((web + 1)) DATA=$work/r WRITER=127.0.0.1 "$here/../examples/tenants/tenants" >"$work/r.log" 2>&1 &
+    local replica=$!
+    up "$r"
+    ask "no admin" -d "Acme Ltd" "$w/tenants/acme"
+    ask "make acme" -H "$token" -d "Acme Ltd" "$w/tenants/acme"
+    ask "make bo" -H "$token" -d "Bo's Shop" "$w/tenants/bo"
+    ask "again" -H "$token" -d "Bo's Shop" "$w/tenants/bo"
+    ask "a wrong name" -H "$token" -d "x" "$w/tenants/Bo.x"
+    of "acme writes" acme -c "$jar" -d "of acme" "$w/notes"
+    of "bo writes" bo -d "of bo" "$w/notes"
+    # Its own write, though it asks the replica at once.
+    of "acme reads on the replica" acme -b "$jar" "$r/notes"
+    for i in 1 2 3; do
+        curl -s -c "$jar" -H "Host: acme.example.com" -d "more $i" "$w/notes" >/dev/null
+        curl -s -b "$jar" -H "Host: acme.example.com" "$r/notes" | grep -c "more $i"
+    done
+    of "bo has its own" bo "$w/notes"
+    of "nobody" nobody "$r/notes"
+    of "a write on the replica" acme -d "no" "$r/notes"
+    curl -s -D - -o /dev/null -H "Host: acme.example.com" -d "no" "$r/notes" | grep -i fly-replay | tr -d '\r'
+    ask "remove acme" -H "$token" -X DELETE "$w/tenants/acme"
+    of "acme is gone" acme "$w/notes"
+    for _ in $(seq 100); do [[ $(curl -s -o /dev/null -w '%{http_code}' -H "Host: acme.example.com" "$r/notes") == 404 ]] && break; sleep 0.05; done
+    of "on the replica too" acme "$r/notes"
+    ask "health" "$r/health"
+    kill "$writer"; wait "$writer" 2>/dev/null
+    ask "the writer is away" "$r/health"
+    kill "$replica"; wait "$replica" 2>/dev/null
+}
+if (cd "$here/../examples/tenants" && "$hex" build "$@") >"$work/tenants.build" 2>&1; then
+    (tenants) >"$work/out" 2>&1
+    same "examples/tenants, a writer and a replica" "$here/tenants.expected.txt" "$work/out"
+else
+    bad "build examples/tenants"; cat "$work/tenants.build"
+fi
+
 # Six tasks that migrate one new database at once run each migration once.
 printf 'migrated, migrated, migrated, migrated, migrated, migrated\nproject template\nran clients/tenant 0001_init\n' >"$work/want"
 for at in memory "$work/data"; do

@@ -1,0 +1,157 @@
+// The routes. The subdomain says which tenant a request is of, and so which
+// database its queries run on.
+
+pub type error =
+  | Database(Sql.sqlError)
+  | Wrong(string)
+  | Taken(string)
+  | Unknown(string)
+  | NotAdmin
+  | ReadOnly
+
+let toResponse = (config: Config.t, e: error): Http.response =>
+  switch e {
+  | Database(e) => Http.text(Sql.message(e), ~status=500)
+  | Wrong(why) => Http.text(why, ~status=400)
+  | Taken(name) => Http.text(`there is a tenant "${name}"`, ~status=409)
+  | Unknown(name) => Http.text(`there is no tenant "${name}"`, ~status=404)
+  | NotAdmin => Http.text("this takes the admin's token", ~status=401)
+  // On Fly.io its proxy sees `fly-replay`, and sends the request to the
+  // writer instead of this answer to the browser.
+  | ReadOnly => {
+    let res = Http.text(
+      "this server only reads: write to the writer",
+      ~status=503,
+    )
+    let mut headers = res.headers
+    switch config.primaryRegion {
+    | Some(region) =>
+      headers->Http.Headers.set("fly-replay", `region=${region}`)
+    | None => ()
+    }
+    {...res, headers}
+  }
+  }
+
+let sql = (r: result<'a, Sql.sqlError>): result<'a, error> =>
+  r->Result.mapError(e => Database(e))
+
+let header = (req: Http.request, name: string): string =>
+  req->Http.Request.headers->Http.Headers.get(name)->Option.getOr("")
+
+let body = (req: Http.request): result<string, error> =>
+  switch req->Http.Request.text {
+  | "" => Error(Wrong("the body is empty"))
+  | text => Ok(text)
+  }
+
+// acme.example.com -> "acme"
+let tenantOf = (req: Http.request): string =>
+  header(req, "host")->String.split(".")->Array.at(0)->Option.getOr("")
+
+// A browser that wrote sends back how far the writer was then, so that it
+// reads its own write from a replica too.
+let cookie = "at"
+
+// Runs `f` on the database of the request's tenant.
+let inTenant = (
+  tenants: Turso.Databases.t,
+  req: Http.request,
+  f: Turso.t => result<'a, Sql.sqlError>,
+): result<'a, error> => {
+  let name = tenantOf(req)
+  if !tenants->Turso.Databases.has(name) { return Error(Unknown(name)) }
+  sql(tenants->Turso.Databases.use(name, db => {
+    switch Http.Cookie.get(req, cookie)
+    ->Option.flatMap(Turso.Position.fromString) {
+    // Not there after a second: it reads what is here.
+    | Some(at) => { let _ = db->Turso.waitFor(at, ~ms=1000) }
+    | None => ()
+    }
+    f(db)
+  }))
+}
+
+// Compared in constant time.
+let admin = (config: Config.t, req: Http.request): result<unit, error> => {
+  let given = Bytes.fromString(header(req, "authorization"))
+  let wanted = Bytes.fromString(`Bearer ${config.adminToken}`)
+  if Crypto.equal(given, wanted) { Ok() } else { Error(NotAdmin) }
+}
+
+// A replica only reads: each route that writes begins with this.
+let onWriter = (config: Config.t): result<unit, error> =>
+  if Option.isSome(config.writer) { Error(ReadOnly) } else { Ok() }
+
+pub let routes = (
+  config: Config.t,
+  master: Turso.t,
+  tenants: Turso.Databases.t,
+): Http.router<error> =>
+  Http.router(~onError=e => toResponse(config, e))
+  // Whether this server can take traffic: on a replica, whether its writer
+  // answers.
+  ->Http.get(
+    "/health",
+    _ =>
+      Ok(
+        if Turso.Databases.status(tenants).connected {
+          Http.text("ok")
+        } else {
+          Http.text("the writer does not answer", ~status=503)
+        },
+      ),
+  )
+  ->Http.get("/tenants", req => {
+    admin(config, req)?
+    Ok(Http.json(sql(master->Query.all(Tables.tenants))?))
+  })
+  // The database first, then its row: what is left when the program stops in
+  // between is a database nobody is told of.
+  ->Http.post("/tenants/:name", req => {
+    onWriter(config)?
+    admin(config, req)?
+    let name = req->Http.param("name")
+    let company = body(req)?
+    if tenants->Turso.Databases.has(name) { return Error(Taken(name)) }
+    tenants
+    ->Turso.Databases.create(name)
+    ->Result.mapError(e => Wrong(Sql.message(e)))?
+    let _ =
+      sql(master->Query.run(Query.insert(Tables.tenants, {name, company})))?
+    Ok(Http.text(`${name} is there`, ~status=201))
+  })
+  // The other way round.
+  ->Http.delete("/tenants/:name", req => {
+    onWriter(config)?
+    admin(config, req)?
+    let name = req->Http.param("name")
+    if !tenants->Turso.Databases.has(name) { return Error(Unknown(name)) }
+    let _ =
+      sql(
+        master
+        ->Query.run(
+          Tables.tenants->Query.filter(t => t.name == name)->Query.delete,
+        ),
+      )?
+    sql(tenants->Turso.Databases.remove(name))?
+    Ok(Http.noContent())
+  })
+  ->Http.get(
+    "/notes",
+    req =>
+      Ok(Http.json(inTenant(tenants, req, db => db->Query.all(Tables.notes))?)),
+  )
+  ->Http.post("/notes", req => {
+    onWriter(config)?
+    let title = body(req)?
+    let at =
+      inTenant(tenants, req, db => {
+        let _ = db->Query.run(Query.insert(Tables.notes, {title: title}))?
+        Ok(Turso.position(db))
+      })?
+    Ok(
+      Http.text("saved", ~status=201)
+      ->Http.Cookie.set(cookie, Turso.Position.toString(at)),
+    )
+  })

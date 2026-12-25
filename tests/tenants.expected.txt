@@ -1,0 +1,36 @@
+no admin
+this takes the admin's token  401
+make acme
+acme is there  201
+make bo
+bo is there  201
+again
+there is a tenant "bo"  409
+a wrong name
+"Bo.x" is not a name for a database: use 1 to 64 of a-z, 0-9, `-` and `_`, beginning with a letter or a digit  400
+acme writes
+saved  201
+bo writes
+saved  201
+acme reads on the replica
+[{"id":1,"title":"of acme"}]  200
+1
+1
+1
+bo has its own
+[{"id":1,"title":"of bo"}]  200
+nobody
+there is no tenant "nobody"  404
+a write on the replica
+this server only reads: write to the writer  503
+fly-replay: region=sin
+remove acme
+  204
+acme is gone
+there is no tenant "acme"  404
+on the replica too
+there is no tenant "acme"  404
+health
+ok  200
+the writer is away
+the writer does not answer  503

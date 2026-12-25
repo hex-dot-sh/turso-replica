@@ -1,0 +1,28 @@
+// One program for the writer and its replicas; the README says how to run it.
+
+let sql = (r: result<'a, Sql.sqlError>, what: string): result<'a, Error.t> =>
+  r->Result.mapError(e => Error.make(`${what}: ${Sql.message(e)}`))
+
+pub let main = (_args: array<string>): result<unit, Error.t> => {
+  let config: Config.t = Env.load()?
+  let port = config.replicationPort->Option.getOr(7400)
+  Fs.mkdir(config.data, ~recursive=true)->Error.context("the folder")?
+  // Its tables are not the tenants', so it is a database of its own.
+  let master =
+    Turso.connect(
+      `file:${config.data}/master.db`,
+      ~replication=Config.replication(config, port + 1),
+    )
+    ->sql("the master")?
+  master->Query.migrate(Tables.master)->sql("the master")?
+  let tenants =
+    Turso.Databases.connect(
+      `${config.data}/tenants`,
+      ~replication=Config.replication(config, port),
+      ~prepare=db => db->Query.migrate(Tables.tenant),
+    )
+    ->sql("the tenants")?
+  Console.log(`serving on ${config.port}`)
+  Http.serve(App.routes(config, master, tenants), ~port=config.port)
+  ->Error.context("serving")
+}

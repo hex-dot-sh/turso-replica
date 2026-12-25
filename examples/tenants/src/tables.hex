@@ -1,0 +1,12 @@
+// The master database: a row for each tenant.
+@deriving(Query.Table, Json)
+@name("tenants")
+pub type tenant = {@primary name: string, company: string}
+
+// The database of each tenant. No column says whose a note is.
+@deriving(Query.Table, Json)
+@name("notes")
+pub type note = {@primary @autoIncrement id: int, title: string}
+
+pub let master = Sqlite.schema("master", [tenants])
+pub let tenant = Sqlite.schema("tenant", [notes])

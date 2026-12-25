@@ -1,0 +1,26 @@
+// The settings, from the environment: `PORT`, `DATA`, `TOKEN`, `ADMIN_TOKEN`,
+// and on a replica `WRITER`, the host of its writer. A missing or wrong one
+// stops the program before it serves anything.
+
+@deriving(Json, Validate)
+pub type t = {
+  @min(1) @max(65535) port: int,
+  // The folder of the databases, on a disk that stays.
+  @nonEmpty data: string,
+  // The secret the writer and its replicas share.
+  @minLength(8) token: string,
+  // What makes and removes tenants.
+  @minLength(8) adminToken: string,
+  writer?: string,
+  // The port of the tenants' replication; the master's is the next. 7400.
+  replicationPort?: int,
+  // On Fly.io: the region of the writer, for writes that come to a replica.
+  primaryRegion?: string,
+}
+
+/** The writer listens at the port, a replica connects to it there. */
+pub let replication = (c: t, port: int): Turso.replication =>
+  switch c.writer {
+  | Some(host) => Turso.Replica({writer: `${host}:${port}`, token: c.token})
+  | None => Turso.Writer({listen: `0.0.0.0:${port}`, token: c.token})
+  }

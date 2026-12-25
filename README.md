@@ -55,6 +55,7 @@ let projects = tenants->Turso.Databases.use("acme", db =>
 - **`~prepare`** runs on each database at its first use after the program starts. After a deploy that changes the schema, `prepareAll` does the rest in the background, and returns those it failed on.
 - **`~maxOpen`** (1000) databases are open at once, and one still for `~idleMs` (5 minutes) is closed. An open one takes about 0.3 MB; opening one again takes a few milliseconds.
 - **Replication** is the folder's: see "A replica of a folder" below.
+- **A whole program** is in [`examples/tenants`](examples/tenants): a tenant for each subdomain, a master database, and replicas.
 - **No transaction covers two databases.** Create a tenant's database before its row in a database of all tenants, and remove the row first.
 
 ## Replication
