@@ -26,34 +26,33 @@
 //!   the generation that runs, and the replica goes on from its start.
 //!   The same goes for one that fell behind while it followed.
 //! - **A question.** A replica that is asked whether it is ready asks the
-//!   writer where it is ([`Message::Where`]), on a connection of its own
-//!   that ends with the answer.
-//! - **The connection.** One thread accepts on `listen`, and one serves
-//!   each replica, with blocking sockets. Both sides prove they
+//!   writer where it is ([`Message::Where`]).
+//! - **The connection** is [`super::hub`]'s: one for each replica, however
+//!   many databases it follows. Both sides prove they
 //!   know `token` with an HMAC of two fresh nonces, without sending it;
 //!   with a TLS context the connection is TLS.
 //!
 //! The wire, after the greeting (`HEXTURSO`, a version and a nonce each
-//! way), is messages of a tag, a length (u32) and that many bytes, numbers
-//! little-endian; [`Message`] lists them.
+//! way), is messages of a tag, a length (u32), a stream (u32) and that many
+//! bytes, numbers little-endian; [`Message`] lists them.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
-use rustls::ServerConfig;
 use turso_core::io::{FileId, FileSyncType};
 use turso_core::{
     Buffer, Clock, Completion, File, MemoryIO, MonotonicInstant, OpenFlags, WallClockInstant, IO,
 };
+
+use super::hub::{Held, Link, Watchers};
 
 /// The size of the log's header.
 pub(crate) const HEADER: u64 = 56;
@@ -69,11 +68,11 @@ const EXT_HEADER: usize = 40;
 const TRAILER: usize = 8;
 
 /// What a replica is sent at most in one message of frames, unless one
-/// frame is larger.
-const CHUNK: usize = 1 << 20;
-/// How long a replica's connection may be silent before the writer sends
-/// where it is, so a replica knows the writer is there.
-pub(crate) const BEAT: Duration = Duration::from_secs(1);
+/// frame is larger. Databases that share a connection take turns, a message
+/// each, so this is what one waits for another.
+pub(crate) const CHUNK: usize = 256 << 10;
+/// What the log of one of many databases may keep, however small it is.
+const LEAST_KEPT: u64 = 256 << 10;
 
 fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
@@ -132,12 +131,18 @@ pub(crate) struct Log {
     pub(crate) id: [u8; 16],
     state: Mutex<State>,
     /// Told when the log is synced further, or cut.
-    changed: Condvar,
+    watchers: Watchers,
     /// Held by a reader of the live log while it reads, and by the cut,
     /// which copies the generation out before Turso cuts the file.
     cutting: RwLock<()>,
-    /// Whether the writer has stopped, so the replicas' threads end.
-    pub(crate) stopped: AtomicBool,
+    /// Whether the kept generations are together no larger than the
+    /// database, up to `keep`: beyond that a copy is the shorter way.
+    sized: bool,
+    /// Whether the database is being removed, and whether it was.
+    leaving: AtomicBool,
+    removed: AtomicBool,
+    /// The copies of the database under way.
+    copies: Mutex<Vec<Weak<Held>>>,
     /// Held while `writer` is written, by one thread at a time.
     saving: Mutex<()>,
 }
@@ -187,7 +192,7 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
+pub(crate) fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
     let mut out = [0u8; N];
     if text.len() != N * 2 {
         return None;
@@ -203,11 +208,19 @@ fn salt_of(header: &[u8]) -> Option<[u8; 8]> {
     header.get(8..16)?.try_into().ok()
 }
 
+/// The id of the log of the database at `path`, if it has one.
+pub(crate) fn id_of(path: &Path) -> Option<[u8; 16]> {
+    let mut dir = path.as_os_str().to_owned();
+    dir.push("-replication/writer");
+    let saved = fs::read_to_string(PathBuf::from(dir)).ok()?;
+    unhex(saved.lines().find_map(|l| l.strip_prefix("id "))?.trim())
+}
+
 impl Log {
     /// The log of the database at `path`, as the writer left it: its id,
     /// its generation and its kept generations from
     /// `app.db-replication/`, made the first time.
-    pub(crate) fn open(path: &Path, keep: u64) -> io::Result<Log> {
+    pub(crate) fn open(path: &Path, keep: u64, sized: bool) -> io::Result<Log> {
         // As Turso names the files it opens.
         let path = &canonical(path);
         let name = |end: &str| {
@@ -277,9 +290,12 @@ impl Log {
                 kept: kept.into(),
                 foreign,
             }),
-            changed: Condvar::new(),
+            watchers: Watchers::default(),
             cutting: RwLock::new(()),
-            stopped: AtomicBool::new(false),
+            sized,
+            leaving: AtomicBool::new(false),
+            removed: AtomicBool::new(false),
+            copies: Mutex::default(),
             saving: Mutex::new(()),
         };
         let salt = log.state().salt;
@@ -360,7 +376,7 @@ impl Log {
             // Read when the writer starts again, to know its own log.
             let _ = self.save(generation, Some(salt));
         }
-        self.changed.notify_all();
+        self.watchers.wake();
     }
 
     /// A header is about to be written: one with a new salt starts a new
@@ -410,6 +426,10 @@ impl Log {
                 Err(e) => eprintln!("hex: cannot keep generation {generation} of the log: {e}"),
             }
         }
+        let keep = match fs::metadata(&self.database) {
+            Ok(file) if self.sized => self.keep.min(file.len().max(LEAST_KEPT)),
+            _ => self.keep,
+        };
         let next = {
             let mut state = self.state();
             if durable > HEADER {
@@ -426,7 +446,7 @@ impl Log {
             }
             let mut total: u64 = state.kept.iter().map(|(_, size)| size).sum();
             let mut dropped = Vec::new();
-            while total > self.keep {
+            while total > keep {
                 let Some((old, size)) = state.kept.pop_front() else {
                     break;
                 };
@@ -439,7 +459,7 @@ impl Log {
             state.generation
         };
         let _ = self.save(next, None);
-        self.changed.notify_all();
+        self.watchers.wake();
     }
 
     fn keep_generation(&self, generation: u64, len: u64) -> io::Result<()> {
@@ -457,7 +477,18 @@ impl Log {
 
     /// The frames of the log from `(generation, offset)`, up to about
     /// [`CHUNK`] bytes; an offset inside the header is the start.
+    #[cfg(test)]
     pub(crate) fn read(&self, generation: u64, offset: u64) -> io::Result<Piece> {
+        self.read_up_to(generation, offset, CHUNK)
+    }
+
+    /// [`Log::read`] up to about `most` bytes.
+    pub(crate) fn read_up_to(
+        &self,
+        generation: u64,
+        offset: u64,
+        most: usize,
+    ) -> io::Result<Piece> {
         let _reading = self.cutting.read().unwrap_or_else(|e| e.into_inner());
         let (current, durable, kept) = {
             let state = self.state();
@@ -484,11 +515,11 @@ impl Log {
         } else {
             return Ok(Piece::Gone);
         };
-        let want = (end - start).min((CHUNK + CHUNK / 2) as u64) as usize;
+        let want = (end - start).min((most + most / 2) as u64) as usize;
         let mut bytes = vec![0u8; want];
         file.read_exact_at(&mut bytes, start)?;
         let body = if start == 0 { HEADER as usize } else { 0 };
-        let whole = whole_frames(&bytes[body..], CHUNK);
+        let whole = whole_frames(&bytes[body..], most);
         if whole == 0 {
             // Within the synced part every frame is whole: this one is
             // larger than was read.
@@ -513,15 +544,49 @@ impl Log {
         })
     }
 
-    /// Waits until the log is synced further than `(generation, offset)`,
-    /// or cut, or `limit` passes.
-    pub(crate) fn wait(&self, generation: u64, offset: u64, limit: Duration) {
-        let state = self.state();
-        let _ = self.changed.wait_timeout_while(state, limit, |s| {
-            s.generation == generation
-                && s.durable <= offset.max(HEADER)
-                && !self.stopped.load(Ordering::SeqCst)
-        });
+    /// `stream` of `link` has a turn whenever the log changes, until
+    /// [`Log::unwatch`].
+    pub(crate) fn watch(&self, link: &Arc<Link>, stream: u32) {
+        self.watchers.add(link, stream);
+    }
+
+    pub(crate) fn unwatch(&self, link: &Arc<Link>, stream: u32) {
+        self.watchers.remove(link, stream);
+    }
+
+    /// A copy of the database is under way as long as `held` is.
+    pub(crate) fn copied_under(&self, held: &Arc<Held>) {
+        let mut copies = self.copies.lock().unwrap_or_else(|e| e.into_inner());
+        copies.retain(|copy| copy.strong_count() > 0);
+        copies.push(Arc::downgrade(held));
+    }
+
+    /// The database is being removed, or is not after all. No copy of one
+    /// that is holds it any longer.
+    pub(crate) fn leaves(&self, leaving: bool) {
+        self.leaving.store(leaving, Ordering::SeqCst);
+        if leaving {
+            let copies =
+                std::mem::take(&mut *self.copies.lock().unwrap_or_else(|e| e.into_inner()));
+            for copy in copies.iter().filter_map(Weak::upgrade) {
+                copy.let_go();
+            }
+        }
+        self.watchers.wake();
+    }
+
+    /// The database is gone: whoever follows it is told.
+    pub(crate) fn remove(&self) {
+        self.removed.store(true, Ordering::SeqCst);
+        self.watchers.wake();
+    }
+
+    pub(crate) fn leaving(&self) -> bool {
+        self.leaving.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn removed(&self) -> bool {
+        self.removed.load(Ordering::SeqCst)
     }
 
     /// The database as it was when the generation that runs began: the
@@ -780,12 +845,30 @@ pub(crate) const GREETING: &[u8; 8] = b"HEXTURSO";
 /// The version of the wire, and so of what crosses it: Turso's log, whose
 /// format the writer and its replicas share only when built with the same
 /// version of Hex.
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
 /// The largest message a side reads, other than a copy's pieces.
 const MOST: u32 = 64 << 20;
 
-/// The messages after the greeting, by their tag.
+/// Where a replica is: the id of the writer's log, a generation of it, and
+/// an offset in that.
+pub(crate) type Place = ([u8; 16], u64, u64);
+
+/// The stream of what concerns the connection alone.
+const CONNECTION: u32 = 0;
+
+fn put_place(out: &mut Vec<u8>, at: &Option<Place>) {
+    if let Some((writer, generation, offset)) = at {
+        out.extend_from_slice(writer);
+        out.extend_from_slice(&generation.to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+    }
+}
+
+/// The messages after the greeting, by their tag. Each is sent on a stream,
+/// a number the replica gave a database when it asked to follow it, so that
+/// one connection serves any number of them.
 #[derive(Debug, PartialEq)]
+#[cfg_attr(test, derive(Clone))]
 pub(crate) enum Message {
     /// Replica: its proof of the token (32 bytes).
     Proof(Vec<u8>),
@@ -796,14 +879,37 @@ pub(crate) enum Message {
     },
     /// Writer: why it ends the connection.
     Refused(String),
-    /// Replica: where it is, if anywhere.
-    From(Option<([u8; 16], u64, u64)>),
-    /// Replica, in place of `From`: where the writer is, answered with
-    /// one `At`, which ends the connection.
-    Where,
-    /// Writer: a copy of the database at the start of `generation`, its
-    /// `app.db` and `app.db-wal`, follows in [`Message::Piece`]s.
+    /// Replica: it follows the database `name` on this stream from now on,
+    /// from where it is, if anywhere.
+    Follow {
+        name: String,
+        at: Option<Place>,
+    },
+    /// Replica: it follows this stream no more.
+    Unfollow,
+    /// Replica: so many bytes of the stream's pieces and frames are dealt
+    /// with, and as many more may come.
+    Took(u64),
+    /// Replica: where is the database `name` on the writer?
+    Where {
+        name: String,
+    },
+    /// Writer: to `Where`, on its stream; nowhere when it has no such
+    /// database.
+    Answer(Option<Place>),
+    /// Writer: it is there, once a second when it has nothing else to say.
+    Beat,
+    /// Writer: there is no database of the name, and the stream ends.
+    Unknown,
+    /// Writer: the database was removed, and the stream ends.
+    Removed,
+    /// Writer: why the stream ends though the database is there.
+    Lost(String),
+    /// Writer: a copy of the database at the start of `generation`, under
+    /// the id of its log, its `app.db` and `app.db-wal`, follows in
+    /// [`Message::Piece`]s.
     Copy {
+        writer: [u8; 16],
         generation: u64,
         database: u64,
         wal: u64,
@@ -841,20 +947,39 @@ impl Message {
                 out.extend_from_slice(why.as_bytes());
                 b'r'
             }
-            Message::From(at) => {
-                if let Some((writer, generation, offset)) = at {
-                    out.extend_from_slice(writer);
-                    out.extend_from_slice(&generation.to_le_bytes());
-                    out.extend_from_slice(&offset.to_le_bytes());
-                }
+            Message::Follow { name, at } => {
+                out.push(at.is_some() as u8);
+                put_place(&mut out, at);
+                out.extend_from_slice(name.as_bytes());
                 b'f'
             }
-            Message::Where => b'q',
+            Message::Unfollow => b'u',
+            Message::Took(bytes) => {
+                out.extend_from_slice(&bytes.to_le_bytes());
+                b't'
+            }
+            Message::Where { name } => {
+                out.extend_from_slice(name.as_bytes());
+                b'q'
+            }
+            Message::Answer(at) => {
+                put_place(&mut out, at);
+                b'n'
+            }
+            Message::Beat => b'b',
+            Message::Unknown => b'k',
+            Message::Removed => b'x',
+            Message::Lost(why) => {
+                out.extend_from_slice(why.as_bytes());
+                b'e'
+            }
             Message::Copy {
+                writer,
                 generation,
                 database,
                 wal,
             } => {
+                out.extend_from_slice(writer);
                 for n in [generation, database, wal] {
                     out.extend_from_slice(&n.to_le_bytes());
                 }
@@ -894,6 +1019,10 @@ impl Message {
                 .and_then(|b| b.try_into().ok())
                 .ok_or_else(bad)
         };
+        let text = |at: usize| -> io::Result<String> {
+            let bytes = body.get(at..).ok_or_else(bad)?;
+            String::from_utf8(bytes.to_vec()).map_err(|_| bad())
+        };
         Ok(match tag {
             b'p' if body.len() == 32 => Message::Proof(body),
             b'a' if body.len() == 48 => Message::Accepted {
@@ -901,13 +1030,28 @@ impl Message {
                 writer: id(32)?,
             },
             b'r' => Message::Refused(String::from_utf8_lossy(&body).into_owned()),
-            b'f' if body.is_empty() => Message::From(None),
-            b'f' if body.len() == 32 => Message::From(Some((id(0)?, n(16)?, n(24)?))),
-            b'q' if body.is_empty() => Message::Where,
-            b'c' if body.len() == 24 => Message::Copy {
-                generation: n(0)?,
-                database: n(8)?,
-                wal: n(16)?,
+            b'f' if body.first() == Some(&0) => Message::Follow {
+                name: text(1)?,
+                at: None,
+            },
+            b'f' if body.first() == Some(&1) => Message::Follow {
+                name: text(33)?,
+                at: Some((id(1)?, n(17)?, n(25)?)),
+            },
+            b'u' if body.is_empty() => Message::Unfollow,
+            b't' if body.len() == 8 => Message::Took(n(0)?),
+            b'q' => Message::Where { name: text(0)? },
+            b'n' if body.is_empty() => Message::Answer(None),
+            b'n' if body.len() == 32 => Message::Answer(Some((id(0)?, n(16)?, n(24)?))),
+            b'b' if body.is_empty() => Message::Beat,
+            b'k' if body.is_empty() => Message::Unknown,
+            b'x' if body.is_empty() => Message::Removed,
+            b'e' => Message::Lost(String::from_utf8_lossy(&body).into_owned()),
+            b'c' if body.len() == 40 => Message::Copy {
+                writer: id(0)?,
+                generation: n(16)?,
+                database: n(24)?,
+                wal: n(32)?,
             },
             b'd' => Message::Piece(body),
             b'l' if body.len() >= 21 => Message::Frames {
@@ -931,21 +1075,32 @@ impl Message {
 }
 
 pub(crate) fn send(to: &mut dyn Write, message: &Message) -> io::Result<()> {
+    send_on(to, CONNECTION, message)
+}
+
+pub(crate) fn send_on(to: &mut dyn Write, stream: u32, message: &Message) -> io::Result<()> {
     let (tag, body) = message.encode();
     let len = u32::try_from(body.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a message too large"))?;
-    let mut whole = Vec::with_capacity(5 + body.len());
+    let mut whole = Vec::with_capacity(9 + body.len());
     whole.push(tag);
     whole.extend_from_slice(&len.to_le_bytes());
+    whole.extend_from_slice(&stream.to_le_bytes());
     whole.extend_from_slice(&body);
     to.write_all(&whole)?;
     to.flush()
 }
 
+/// A message on a connection of one stream.
 pub(crate) fn receive(from: &mut dyn Read) -> io::Result<Message> {
-    let mut head = [0u8; 5];
+    receive_on(from).map(|(_, message)| message)
+}
+
+pub(crate) fn receive_on(from: &mut dyn Read) -> io::Result<(u32, Message)> {
+    let mut head = [0u8; 9];
     from.read_exact(&mut head)?;
-    let len = u32::from_le_bytes(head[1..].try_into().expect("four bytes"));
+    let len = u32::from_le_bytes(head[1..5].try_into().expect("four bytes"));
+    let stream = u32::from_le_bytes(head[5..].try_into().expect("four bytes"));
     if len > MOST {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -954,7 +1109,7 @@ pub(crate) fn receive(from: &mut dyn Read) -> io::Result<Message> {
     }
     let mut body = vec![0u8; len as usize];
     from.read_exact(&mut body)?;
-    Message::decode(head[0], body)
+    Ok((stream, Message::decode(head[0], body)?))
 }
 
 /// The greeting: [`GREETING`], [`VERSION`] and a fresh nonce.
@@ -1028,23 +1183,6 @@ pub(crate) fn proves(
 pub(crate) trait Stream: Read + Write + Send {}
 impl<T: Read + Write + Send> Stream for T {}
 
-/// What a writer needs to serve: its log, its token, TLS if any, and a
-/// way to hold off checkpoints while it copies the database.
-pub(crate) struct Serving {
-    pub(crate) log: Arc<Log>,
-    pub(crate) token: String,
-    pub(crate) tls: Option<Arc<ServerConfig>>,
-    /// Opens a transaction that holds off checkpoints, and closes it when
-    /// dropped.
-    pub(crate) hold: Box<dyn Fn() -> io::Result<Box<dyn Send>> + Send + Sync>,
-    /// The replicas connected, by a number of their connection's: their
-    /// address, and how far they have been sent the log.
-    pub(crate) replicas: Mutex<BTreeMap<u64, Sent>>,
-}
-
-/// A replica's address, and how far it has been sent the log.
-pub(crate) type Sent = (SocketAddr, Option<(u64, u64)>);
-
 /// An offset in a generation as positions compare it: one inside the
 /// header is the generation's start.
 pub(crate) fn settled(offset: u64) -> u64 {
@@ -1053,310 +1191,6 @@ pub(crate) fn settled(offset: u64) -> u64 {
     } else {
         offset
     }
-}
-
-impl Serving {
-    pub(crate) fn new(
-        log: Arc<Log>,
-        token: String,
-        tls: Option<Arc<ServerConfig>>,
-        hold: Box<dyn Fn() -> io::Result<Box<dyn Send>> + Send + Sync>,
-    ) -> Serving {
-        Serving {
-            log,
-            token,
-            tls,
-            hold,
-            replicas: Mutex::new(BTreeMap::new()),
-        }
-    }
-
-    /// The replicas connected, and how far each has been sent the log.
-    pub(crate) fn replicas(&self) -> Vec<Sent> {
-        let replicas = self.replicas.lock().unwrap_or_else(|e| e.into_inner());
-        replicas.values().copied().collect()
-    }
-
-    fn note(&self, number: u64, at: Option<(u64, u64)>) {
-        let mut replicas = self.replicas.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = replicas.get_mut(&number) {
-            entry.1 = at.map(|(g, o)| (g, settled(o)));
-        }
-    }
-}
-
-/// A replica's entry in [`Serving::replicas`], removed when its connection
-/// ends.
-struct Connected<'a> {
-    serving: &'a Serving,
-    number: u64,
-}
-
-impl Drop for Connected<'_> {
-    fn drop(&mut self) {
-        let mut replicas = (self.serving.replicas.lock()).unwrap_or_else(|e| e.into_inner());
-        replicas.remove(&self.number);
-    }
-}
-
-/// Numbers the connections of replicas.
-static CONNECTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Listens on `listen`, at once, so that an address in use is the
-/// caller's error; the replicas are served once [`serve`] runs.
-pub(crate) fn listen(listen: &str) -> io::Result<TcpListener> {
-    TcpListener::bind(listen)
-}
-
-/// Accepts replicas on `listener` until the writer stops, each on a
-/// thread of its own.
-pub(crate) fn serve(listener: TcpListener, serving: Arc<Serving>) -> io::Result<SocketAddr> {
-    let at = listener.local_addr()?;
-    std::thread::Builder::new()
-        .name("hex-turso-writer".into())
-        .spawn(move || {
-            for stream in listener.incoming() {
-                if serving.log.stopped.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Ok(stream) = stream else { continue };
-                let serving = serving.clone();
-                let _ = std::thread::Builder::new()
-                    .name("hex-turso-replica".into())
-                    .spawn(move || {
-                        if let Err(e) = serve_one(stream, &serving) {
-                            let gone = matches!(
-                                e.kind(),
-                                io::ErrorKind::BrokenPipe
-                                    | io::ErrorKind::ConnectionReset
-                                    | io::ErrorKind::UnexpectedEof
-                            );
-                            if !gone && !serving.log.stopped.load(Ordering::SeqCst) {
-                                eprintln!("hex: a replica's connection failed: {e}");
-                            }
-                        }
-                    });
-            }
-        })?;
-    Ok(at)
-}
-
-/// Ends the thread that accepts, which is woken by a connection of its
-/// own, and waits up to 5 s for the replicas to be sent what is left of
-/// the log.
-pub(crate) fn stop(log: &Log, at: SocketAddr, serving: Option<&Serving>) {
-    log.stopped.store(true, Ordering::SeqCst);
-    log.changed.notify_all();
-    let _ = TcpStream::connect_timeout(&at, Duration::from_secs(1));
-    let Some(serving) = serving else { return };
-    let start = std::time::Instant::now();
-    while !serving.replicas().is_empty() && start.elapsed() < Duration::from_secs(5) {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-fn serve_one(tcp: TcpStream, serving: &Serving) -> io::Result<()> {
-    tcp.set_nodelay(true)?;
-    let peer = tcp.peer_addr()?;
-    // The greeting and the proof come at once, or not at all.
-    tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
-    tcp.set_write_timeout(Some(Duration::from_secs(30)))?;
-    let mut stream: Box<dyn Stream> = match &serving.tls {
-        Some(config) => {
-            let connection = rustls::ServerConnection::new(config.clone())
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            Box::new(rustls::StreamOwned::new(connection, tcp.try_clone()?))
-        }
-        None => Box::new(tcp.try_clone()?),
-    };
-    let ours = greet(&mut stream)?;
-    let theirs = greeted(&mut stream)?;
-    let Message::Proof(given) = receive(&mut stream)? else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "a replica sent something before its proof",
-        ));
-    };
-    if !proves(&serving.token, "replica", &ours, &theirs, &given) {
-        let why = "the replica's token is not the writer's".to_string();
-        let _ = send(&mut stream, &Message::Refused(why.clone()));
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
-    }
-    let log = &serving.log;
-    send(
-        &mut stream,
-        &Message::Accepted {
-            proof: proof(&serving.token, "writer", &ours, &theirs),
-            writer: log.id,
-        },
-    )?;
-    let from = match receive(&mut stream)? {
-        Message::From(from) => from,
-        Message::Where => {
-            let (generation, offset) = log.position();
-            let offset = settled(offset);
-            return send(&mut stream, &Message::At { generation, offset });
-        }
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "a replica did not say where it is",
-            ))
-        }
-    };
-    tcp.set_read_timeout(None)?;
-    let mut at = match from {
-        Some((writer, generation, offset)) if writer == log.id => Some((generation, offset)),
-        _ => None,
-    };
-    let number = CONNECTIONS.fetch_add(1, Ordering::SeqCst);
-    (serving.replicas.lock().unwrap_or_else(|e| e.into_inner())).insert(number, (peer, at));
-    let _connected = Connected { serving, number };
-    // The last place the replica was told it has everything up to.
-    let mut told: Option<(u64, u64)> = None;
-    loop {
-        if log.stopped.load(Ordering::SeqCst) {
-            // Stopped: what is left of the log goes first.
-            if let Some((generation, offset)) = at {
-                return send_rest(&mut stream, log, generation, offset);
-            }
-            return Ok(());
-        }
-        let Some((generation, offset)) = at else {
-            at = Some(send_copy(&mut stream, serving)?);
-            serving.note(number, at);
-            continue;
-        };
-        match log.read(generation, offset)? {
-            Piece::Frames {
-                generation,
-                start,
-                bytes,
-                seed,
-            } => {
-                let end = start + bytes.len() as u64;
-                send(
-                    &mut stream,
-                    &Message::Frames {
-                        generation,
-                        start,
-                        seed,
-                        bytes,
-                    },
-                )?;
-                at = Some((generation, end));
-                serving.note(number, at);
-            }
-            // A generation ended: the replica has it all, and is told at
-            // once, so that it is as far as the writer.
-            Piece::Next => {
-                at = Some((generation + 1, 0));
-                serving.note(number, at);
-                send(
-                    &mut stream,
-                    &Message::At {
-                        generation: generation + 1,
-                        offset: 0,
-                    },
-                )?;
-            }
-            Piece::Wait => {
-                // Caught up: said at once, not at the next beat, so that a
-                // replica is ready even while the writer is busy.
-                let here = (generation, settled(offset));
-                if told != Some(here) {
-                    send(
-                        &mut stream,
-                        &Message::At {
-                            generation,
-                            offset: here.1,
-                        },
-                    )?;
-                    told = Some(here);
-                }
-                log.wait(generation, offset, BEAT);
-                if matches!(log.read(generation, offset)?, Piece::Wait) {
-                    // Everything up to here was sent: the replica is as
-                    // far as the writer was when it read.
-                    let offset = settled(offset);
-                    send(&mut stream, &Message::At { generation, offset })?;
-                }
-            }
-            // Behind what the writer keeps, when it connects or while it
-            // follows: a copy.
-            Piece::Gone => at = None,
-        }
-    }
-}
-
-/// Sends the log from `(generation, offset)` to where it is synced, and
-/// where that is, when the writer stops.
-fn send_rest(
-    stream: &mut Box<dyn Stream>,
-    log: &Log,
-    mut generation: u64,
-    mut offset: u64,
-) -> io::Result<()> {
-    loop {
-        match log.read(generation, offset)? {
-            Piece::Frames {
-                generation: g,
-                start,
-                bytes,
-                seed,
-            } => {
-                offset = start + bytes.len() as u64;
-                generation = g;
-                send(
-                    stream,
-                    &Message::Frames {
-                        generation,
-                        start,
-                        seed,
-                        bytes,
-                    },
-                )?;
-            }
-            Piece::Next => (generation, offset) = (generation + 1, 0),
-            Piece::Wait => {
-                let offset = settled(offset);
-                return send(stream, &Message::At { generation, offset });
-            }
-            Piece::Gone => return Ok(()),
-        }
-    }
-}
-
-/// Sends a copy of the database, inside a transaction that holds off
-/// checkpoints, and returns where the replica goes on from.
-fn send_copy(stream: &mut Box<dyn Stream>, serving: &Serving) -> io::Result<(u64, u64)> {
-    // Held until the copy is sent: the files do not change meanwhile.
-    let held = (serving.hold)()?;
-    let (generation, database, wal) = serving.log.copy()?;
-    let len = |file: &Option<fs::File>| -> io::Result<u64> {
-        file.as_ref().map_or(Ok(0), |f| Ok(f.metadata()?.len()))
-    };
-    let (database_len, wal_len) = (len(&database)?, len(&wal)?);
-    send(
-        stream,
-        &Message::Copy {
-            generation,
-            database: database_len,
-            wal: wal_len,
-        },
-    )?;
-    for (file, len) in [(database, database_len), (wal, wal_len)] {
-        let Some(file) = file else { continue };
-        let mut at = 0;
-        while at < len {
-            let mut piece = vec![0u8; (len - at).min(CHUNK as u64) as usize];
-            file.read_exact_at(&mut piece, at)?;
-            at += piece.len() as u64;
-            send(stream, &Message::Piece(piece))?;
-        }
-    }
-    drop(held);
-    Ok((generation, 0))
 }
 
 #[cfg(test)]
@@ -1375,10 +1209,25 @@ mod wire {
                 writer: [2; 16],
             },
             Message::Refused("no".into()),
-            Message::From(None),
-            Message::From(Some(([3; 16], 4, 5))),
-            Message::Where,
+            Message::Follow {
+                name: "acme".into(),
+                at: None,
+            },
+            Message::Follow {
+                name: "".into(),
+                at: Some(([3; 16], 4, 5)),
+            },
+            Message::Unfollow,
+            Message::Took(1 << 40),
+            Message::Where { name: "bo".into() },
+            Message::Answer(None),
+            Message::Answer(Some(([4; 16], 5, 6))),
+            Message::Beat,
+            Message::Unknown,
+            Message::Removed,
+            Message::Lost("why".into()),
             Message::Copy {
+                writer: [5; 16],
                 generation: 6,
                 database: 7,
                 wal: 8,
@@ -1403,8 +1252,9 @@ mod wire {
         ];
         for message in all {
             let mut wire = Vec::new();
-            send(&mut wire, &message).unwrap();
-            assert_eq!(receive(&mut wire.as_slice()).unwrap(), message);
+            send_on(&mut wire, 77, &message).unwrap();
+            let got = receive_on(&mut wire.as_slice()).unwrap();
+            assert_eq!(got, (77, message));
         }
     }
 

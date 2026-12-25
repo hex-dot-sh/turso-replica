@@ -109,5 +109,23 @@ pub let main = (args: array<string>): result<unit, Sql.sqlError> => {
   Console.log(why(broken->Turso.Databases.use("t2", titles)))
   Console.log(`failures: ${broken->Turso.Databases.prepareAll->Array.length}`)
   Turso.Databases.close(broken)
+  // Served to replicas, and what they follow has an address.
+  let served =
+    Turso.Databases.connect(
+      dir,
+      ~replication=Turso.Writer({listen: "127.0.0.1:0", token: "secret"}),
+    )?
+  let before = served->Turso.Databases.use("t2", db => Ok(Turso.position(db)))?
+  served->Turso.Databases.use("t2", db => add(db, "served"))?
+  let after = served->Turso.Databases.use("t2", db => Ok(Turso.position(db)))?
+  Console.log(`t2 went on: ${before != after}`)
+  Console.log(`replicas: ${Turso.Databases.status(served).replicas}`)
+  Turso.Databases.close(served)
+  let replica = Turso.Replica({writer: "127.0.0.1:1", token: "secret"})
+  Console.log(
+    why(
+      Turso.Databases.connect(dir, ~replication=replica)->Result.map(_ => ()),
+    ),
+  )
   Ok()
 }

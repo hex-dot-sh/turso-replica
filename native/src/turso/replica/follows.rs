@@ -29,7 +29,8 @@ pub(super) fn writer(path: &Path) -> Database {
 }
 
 pub(super) fn address(db: &Database) -> String {
-    db.shared.writer.as_ref().unwrap().at.to_string()
+    let writer = db.shared.writer.as_ref().unwrap();
+    writer.hub.as_ref().unwrap().at().to_string()
 }
 
 pub(super) fn replica_of(path: &Path, writer: &str) -> Result<Database, Failure> {

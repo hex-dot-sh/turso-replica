@@ -1,7 +1,7 @@
 # Rancangan: ribuan database dalam satu writer
 
 Status: disetujui 2026-12-25, dengan usulan (a) untuk keempat keputusan di
-bawah. Tahap 0 dan 1 selesai; yang berikutnya tahap 2.
+bawah. Tahap 0, 1 dan 2 selesai; yang berikutnya tahap 3.
 
 ## Tujuan
 
@@ -156,7 +156,7 @@ skema berubah:
 ```
 data/tenants/
   group                 id folder ini, dan kunci: satu program per folder
-  removed               daftar database yang dihapus
+  removed               id log dan nama database yang dihapus
   3f/acme.db            database (3f: awal SHA-256 dari namanya)
   3f/acme.db-wal
   3f/acme.db-log
@@ -181,19 +181,22 @@ diikuti punya nomor aliran, supaya namanya tidak dikirim berulang.
 | `Follow {stream, name, at}` | ikuti database ini, dari posisi ini |
 | `Unfollow {stream}` | berhenti mengikuti |
 | `Took {stream, bytes}` | sekian byte sudah diterapkan |
-| `Where {ask, name}` | di mana writer sekarang? |
+| `Where {name}` | di mana writer sekarang? Nomor alirannya nomor tanya |
 
 | Dari writer | |
 |---|---|
-| `Copy`, `Piece`, `Frames`, `At` | seperti sekarang, ditambah `stream` |
-| `Answer {ask, at}` | jawaban `Where` |
+| `Copy`, `Piece`, `Frames`, `At` | seperti sekarang, ditambah `stream`; `Copy` memuat id log database itu |
+| `Answer {at}` | jawaban `Where`, di nomor tanyanya |
 | `Unknown {stream}` | tidak ada database bernama itu |
-| `Removed {stream}` | database itu dihapus |
+| `Removed {stream}` | database yang dipunyai replica itu dihapus |
+| `Lost {stream, why}` | aliran berakhir karena kesalahan di writer |
 | `Beat` | setiap detik, sekali per koneksi, bukan per database |
 
 **Adil antar tenant.** Setiap commit menandai databasenya di antrean koneksi.
 Pengirim bergiliran, satu potongan per database. Setiap database boleh punya
-paling banyak 1 MB yang belum di-`Took`. Jadi salinan 1 GB milik satu tenant,
+paling banyak 4 MB yang belum di-`Took`, dan satu potongan paling besar 256 KB
+(1 MB kalau hanya ada satu aliran). Usulan awalnya 1 MB; 4 MB dipilih supaya
+jarak jauh tidak membatasi salinan (1 MB per bolak-balik 50 ms hanya 20 MB/s). Jadi salinan 1 GB milik satu tenant,
 atau satu database yang lambat diterapkan, tidak menahan yang lain.
 
 **`ready`.** `Where` dikirim lewat koneksi yang sama dengan nomor tanya, dan
@@ -223,6 +226,10 @@ untuk memilih nama yang diberikan ke `use`.
   dari `Log` saja.
 - **Salinan** membuka mesin dulu, seperti sekarang, supaya checkpoint
   tertahan selama file dibaca.
+- **Salinan bersamaan** paling banyak 4 per replica, karena masing-masing
+  menahan satu mesin terbuka. Salinan yang 60 detik tidak diambil replica
+  dihentikan. `remove` tidak menunggu salinan: `Copy` baru di aliran yang sama
+  berarti salinan sebelumnya batal.
 - **Menutup karena diam** tidak menunggu replica. Menunggu sampai 5 detik
   hanya saat program berhenti, satu kali untuk semuanya.
 
@@ -242,9 +249,11 @@ untuk memilih nama yang diberikan ke `use`.
 
 ### Penghapusan
 
-Replica hanya menghapus file kalau writer mengirim `Removed`, yang berasal
-dari daftar `removed`, dan hanya kalau id foldernya sama dengan yang pernah
-diikuti. `Unknown` tidak menghapus apa pun. Tanpa aturan ini, writer yang
+Replica hanya menghapus file kalau writer mengirim `Removed`. Writer mencatat
+database yang dihapus di `removed` menurut id log-nya, sebelum filenya dihapus,
+dan mengirim `Removed` hanya kalau id yang dipunyai replica ada di sana. Id itu
+acak dan milik satu database saja, jadi id folder tidak perlu diperiksa lagi.
+`Unknown` tidak menghapus apa pun. Tanpa aturan ini, writer yang
 menyala dengan volume kosong akan membuat semua replica menghapus datanya.
 
 Saat menyambung, replica mengirim nama database yang ada di disknya, sehingga
@@ -263,8 +272,11 @@ Setiap tahap bisa digabung sendiri dan punya test.
    `create`, `remove`, `~maxOpen`, `~idleMs`, `~prepare`, `prepareAll`. Berguna
    sendiri untuk aplikasi satu mesin. Daftar `removed` dan id folder baru
    dibuat di tahap 2, karena hanya replica yang membutuhkannya.
-2. **Protokol versi 3 dan writer:** satu port, koneksi bersama, giliran,
-   batas 1 MB, mesin terpisah dari log.
+2. **Protokol versi 3 dan writer.** Selesai: satu port, koneksi bersama,
+   giliran, batas 4 MB, mesin terpisah dari log, daftar `removed` dan id folder
+   (`native/src/turso/hub.rs`). `Turso.connect` memakai protokol yang sama
+   dengan satu aliran. Selama replica folder belum ada, yang menguji writer
+   folder adalah replica buatan test.
 3. **Replica:** ikuti yang dipakai, pekerja, `ready`, penghapusan.
 4. **Mode "ikuti semua"** untuk cadangan, kalau diperlukan.
 

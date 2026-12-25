@@ -54,7 +54,7 @@ let projects = tenants->Turso.Databases.use("acme", db =>
 - **`use`** gives the function the database, which stays open while it runs. A name with no database is an error, never a new file; `has` tells beforehand.
 - **`~prepare`** runs on each database at its first use after the program starts. After a deploy that changes the schema, `prepareAll` does the rest in the background, and returns those it failed on.
 - **`~maxOpen`** (1000) databases are open at once, and one still for `~idleMs` (5 minutes) is closed. An open one takes about 0.3 MB; opening one again takes a few milliseconds.
-- **Not replicated yet.** `Turso.connect(~replication)` is for one database; a folder of them on one machine only. The plan is in `docs/many-databases.md`.
+- **Replication is half there.** With `~replication=Turso.Writer({listen, token})` a folder serves all of its databases over one port, but no replica can follow a folder yet. The plan is in `docs/many-databases.md`.
 - **No transaction covers two databases.** Create a tenant's database before its row in a database of all tenants, and remove the row first.
 
 ## Replication

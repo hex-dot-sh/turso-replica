@@ -402,8 +402,8 @@ pub module Databases = {
     prepare: option<Sqlite.t => result<unit, Sql.sqlError>>,
   }
 
-  /** What `status` gives: how many databases there are, how many of them are open, and how many are in use. */
-  pub type status = {databases: int, opened: int, used: int}
+  /** What `status` gives: how many databases there are, how many of them are open, how many are in use, and how many replicas are connected. */
+  pub type status = {databases: int, opened: int, used: int, replicas: int}
 
   // As long as a call waits for a database that others have.
   let patience = 30000
@@ -459,13 +459,15 @@ pub module Databases = {
   }
 
   /**
-  `connect(folder, ~prepare=?, ~maxOpen=?, ~idleMs=300000)` opens the folder of databases `folder`, making it when it is not there. The databases in it are opened as they are used, so this is as quick for ten thousand as for ten.
+  `connect(folder, ~prepare=?, ~maxOpen=?, ~idleMs=300000, ~replication=?)` opens the folder of databases `folder`, making it when it is not there. The databases in it are opened as they are used, so this is as quick for ten thousand as for ten.
 
   `~prepare` runs on each database the first time it is used after the program starts, before anyone else gets it: it is the place for `Query.migrate`. When it fails, that `use` fails with its error, and the next one tries again; other databases do not notice.
 
   At most `~maxOpen` databases are open at once, 1000 unless given, or fewer when the system lets the program open fewer files. When one more is needed, the one that has been still the longest is closed; when all are in use, `use` waits up to 30 s. A database still for `~idleMs` milliseconds is closed. Opening one again takes a few milliseconds.
 
   The databases are in MVCC mode, as `Turso.connect`'s. They keep temporary tables and large sorts in memory. One program at a time opens a folder.
+
+  With `~replication=Turso.Writer({listen, token})` the folder is served to replicas: all of its databases over the one address, and one connection for each replica. A database is followed also while it is closed. Each keeps as many bytes of its past log as it is large, up to `keep`. Whoever has the token can read every database of the folder. `Turso.Replica` cannot follow a folder yet, and is an `Error`.
 
   ## Examples
 
@@ -480,6 +482,7 @@ pub module Databases = {
     ~prepare: option<Sqlite.t => result<unit, Sql.sqlError>>=?,
     ~maxOpen: option<int>=?,
     ~idleMs: int=300000,
+    ~replication: option<replication>=?,
   ): result<t, Sql.sqlError> => {
     let most = switch maxOpen {
     | Some(n) if n < 1 =>
@@ -489,7 +492,35 @@ pub module Databases = {
     | Some(n) => I64.fromInt(n)
     | None => 0i64
     }
-    switch Native.databasesOpen(folder, most, I64.fromInt(idleMs)) {
+    let idle = I64.fromInt(idleMs)
+    let opened = switch replication {
+    | None => Native.databasesOpen(folder, most, idle)
+    | Some(Writer(w)) => {
+      let keep = I64.fromInt(w.keep->Option.getOr(kept))
+      let (tls, cert, key) = switch w.tls {
+      | Some(id) => (1i64, id.cert, id.key)
+      | None => (0i64, "", "")
+      }
+      Native.databasesOpenWriter(
+        folder,
+        most,
+        idle,
+        w.listen,
+        w.token,
+        keep,
+        tls,
+        cert,
+        key,
+      )
+    }
+    | Some(Replica(_)) =>
+      return Error(
+        Sql.Connection(
+          "a folder of databases cannot be a replica yet; `Turso.connect` can, of a writer of one database",
+        ),
+      )
+    }
+    switch opened {
     | Ok(native) => Ok({native, prepare})
     | Error(f) => Error(failed(f))
     }
@@ -599,6 +630,7 @@ pub module Databases = {
       databases: I64.toInt(c.databases),
       opened: I64.toInt(c.opened),
       used: I64.toInt(c.used),
+      replicas: I64.toInt(c.replicas),
     }
   }
 

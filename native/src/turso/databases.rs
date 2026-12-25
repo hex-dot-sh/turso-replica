@@ -12,6 +12,15 @@
 //!   [`Pin`] of its lending; a slot closes only with none. A pin is dropped
 //!   with the value that holds it, so a program that panics, or keeps the
 //!   database past `use`, is counted as well.
+//! - **Replication** is the folder's: one [`Hub`] serves all of its
+//!   databases. A replica follows a [`Log`], which is there with or without
+//!   an engine: [`Group::logs`] sees to it that a file has one log at most,
+//!   shared by the engine that writes it and the streams that read it.
+//! - **Removed** databases are noted in `<folder>/removed` by the id of
+//!   their log before their files are deleted. A replica deletes its own
+//!   only when the writer finds the id there: a writer that merely lacks a
+//!   database, as one that started with an empty disk, says so and nothing
+//!   more.
 //! - **Waiting** is the caller's: a call that would wait (the database is
 //!   being opened or prepared, or every slot is in use) answers `None`, and
 //!   the Hex side sleeps and asks again. A task that holds a database may
@@ -19,16 +28,19 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io;
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use hex_ffi::{export, opaque, record};
 use ring::digest;
+use ring::rand::{SecureRandom, SystemRandom};
 
-use super::{close_shared, open_shared, refused, Database, Shared};
+use super::hub::{self, Found, Hub};
+use super::replication::{hex, id_of, unhex, Log};
+use super::{close_shared, held, open_shared, refused, Database, OfMany, Shared, Wanted};
 use crate::values::Failure;
 
 /// As many databases as are open at once, when the program does not say.
@@ -51,9 +63,11 @@ pub struct Counted {
     pub databases: i64,
     pub opened: i64,
     pub used: i64,
+    /// The replicas connected.
+    pub replicas: i64,
 }
 
-struct Group {
+pub(super) struct Group {
     folder: PathBuf,
     /// `<folder>/group`, locked until the last database is closed.
     lock: Mutex<Option<fs::File>>,
@@ -62,6 +76,12 @@ struct Group {
     /// How long a database is still before it is closed.
     idle: Duration,
     state: Mutex<State>,
+    /// What replicas connect to, and as many bytes as each log keeps.
+    pub(super) hub: OnceLock<(Arc<Hub>, u64)>,
+    /// The logs in use, by the names of their databases. Locked before
+    /// `state` when both are.
+    logs: Mutex<HashMap<String, Weak<Log>>>,
+    pub(super) graves: Mutex<Graves>,
     /// Tells the thread that closes still databases to end.
     ended: Arc<(Mutex<bool>, Condvar)>,
 }
@@ -75,6 +95,120 @@ struct State {
     /// Those being removed: lent to nobody any more.
     leaving: HashSet<String>,
     closed: bool,
+}
+
+/// The databases removed: the ids of their logs, and the file they are in.
+#[derive(Default)]
+pub(super) struct Graves {
+    path: PathBuf,
+    ids: HashSet<[u8; 16]>,
+}
+
+impl Graves {
+    /// Reads `<folder>/removed`, and gives the names in it with their ids.
+    fn read(folder: &Path) -> io::Result<(Graves, HashMap<String, [u8; 16]>)> {
+        let path = folder.join("removed");
+        let mut text = match fs::read_to_string(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            got => got?,
+        };
+        // A line cut short, by a crash, is of a removal that had not begun.
+        let whole = text.rfind('\n').map_or(0, |at| at + 1);
+        if whole < text.len() {
+            text.truncate(whole);
+            let file = fs::OpenOptions::new().write(true).open(&path)?;
+            file.set_len(whole as u64)?;
+        }
+        let (mut ids, mut names) = (HashSet::new(), HashMap::new());
+        for line in text.lines() {
+            let mut words = line.split(' ');
+            let (Some(what), Some(id), Some(name)) =
+                (words.next(), words.next().and_then(unhex), words.next())
+            else {
+                continue;
+            };
+            if what == "removed" {
+                ids.insert(id);
+                names.insert(name.to_string(), id);
+            } else {
+                ids.remove(&id);
+                names.remove(name);
+            }
+        }
+        Ok((Graves { path, ids }, names))
+    }
+
+    /// Notes that the database `name` is removed, or was `kept` after all.
+    pub(super) fn note(&mut self, kept: bool, id: [u8; 16], name: &str) -> io::Result<()> {
+        let mut file = (fs::OpenOptions::new().create(true).append(true)).open(&self.path)?;
+        let what = if kept { "kept" } else { "removed" };
+        file.write_all(format!("{what} {} {name}\n", hex(&id)).as_bytes())?;
+        file.sync_all()?;
+        if kept {
+            self.ids.remove(&id);
+        } else if self.ids.insert(id) && self.ids.len() == 1 {
+            // The file may be new.
+            sync(self.path.parent().unwrap_or(Path::new(".")))?;
+        }
+        Ok(())
+    }
+}
+
+/// The databases of a folder, as its [`Hub`] sees them.
+struct Served(Weak<Group>);
+
+impl hub::Source for Served {
+    fn find(&self, name: &str, has: Option<[u8; 16]>) -> io::Result<Found> {
+        let Some(group) = self.0.upgrade() else {
+            return Ok(Found::Later);
+        };
+        let found = group.find(name, has)?;
+        if let Found::Here(log) = &found {
+            // Written before the folder was replicated: opening it folds
+            // that into the file, which is then copied.
+            if log.foreign() {
+                let opened = group.lend(name, For::Copy).map_err(failed)?;
+                if opened.is_none() || log.foreign() {
+                    return Ok(Found::Later);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn hold(&self, name: &str) -> io::Result<Option<Box<dyn Send>>> {
+        /// Ended in this order.
+        struct Copying {
+            _transaction: Box<dyn Send>,
+            _pin: Pin,
+        }
+        let Some(group) = self.0.upgrade() else {
+            return Ok(None);
+        };
+        let Some((shared, pin)) = group.lend(name, For::Copy).map_err(failed)? else {
+            return Ok(None);
+        };
+        Ok(held(&shared.opened.database())?.map(|transaction| {
+            Box::new(Copying {
+                _transaction: transaction,
+                _pin: pin,
+            }) as Box<dyn Send>
+        }))
+    }
+}
+
+fn failed(f: Failure) -> io::Error {
+    io::Error::other(f.message)
+}
+
+/// What a database is lent for.
+#[derive(Clone, Copy, PartialEq)]
+enum For {
+    Use,
+    /// It is made, and must not be there.
+    Create,
+    /// To be copied to a replica, prepared or not.
+    Copy,
 }
 
 enum Slot {
@@ -130,6 +264,13 @@ fn end(slot: Option<Slot>) {
     }
 }
 
+#[cfg(test)]
+impl Databases {
+    pub(super) fn group(&self) -> &Group {
+        &self.group
+    }
+}
+
 impl Drop for Databases {
     fn drop(&mut self) {
         self.group.close();
@@ -141,11 +282,66 @@ impl Group {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn path(&self, name: &str) -> PathBuf {
+    pub(super) fn path(&self, name: &str) -> PathBuf {
         let hash = digest::digest(&digest::SHA256, name.as_bytes());
         self.folder
             .join(format!("{:02x}", hash.as_ref()[0]))
             .join(format!("{name}.db"))
+    }
+
+    fn logs(&self) -> MutexGuard<'_, HashMap<String, Weak<Log>>> {
+        self.logs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The log of `name`, for its engine; none without replication.
+    pub(super) fn log(&self, name: &str) -> io::Result<Option<Arc<Log>>> {
+        self.log_in(&mut self.logs(), name)
+    }
+
+    fn log_in(
+        &self,
+        logs: &mut HashMap<String, Weak<Log>>,
+        name: &str,
+    ) -> io::Result<Option<Arc<Log>>> {
+        let Some((_, keep)) = self.hub.get() else {
+            return Ok(None);
+        };
+        if let Some(log) = logs.get(name).and_then(Weak::upgrade) {
+            return Ok(Some(log));
+        }
+        let log = Arc::new(Log::open(&self.path(name), *keep, true)?);
+        if logs.len() == logs.capacity() {
+            // Rather than grow, if some are no longer used.
+            logs.retain(|_, log| log.strong_count() > 0);
+        }
+        logs.insert(name.to_string(), Arc::downgrade(&log));
+        Ok(Some(log))
+    }
+
+    /// What `name` is to a replica that has the log of the id `has`.
+    fn find(&self, name: &str, has: Option<[u8; 16]>) -> io::Result<Found> {
+        // Locked throughout: a removal that begins meanwhile finds the log.
+        let mut logs = self.logs();
+        {
+            let state = self.state();
+            if state.closed || state.leaving.contains(name) {
+                return Ok(Found::Later);
+            }
+            if !state.names.contains(name) {
+                let graves = self.graves.lock().unwrap_or_else(|e| e.into_inner());
+                return Ok(match has {
+                    Some(id) if graves.ids.contains(&id) => Found::Removed,
+                    _ => Found::Unknown,
+                });
+            }
+        }
+        let log = self.log_in(&mut logs, name)?;
+        Ok(log.map_or(Found::Later, Found::Here))
+    }
+
+    /// The log of `name`, if anyone has it.
+    fn followed(&self, name: &str) -> Option<Arc<Log>> {
+        self.logs().get(name).and_then(Weak::upgrade)
     }
 
     /// The slot of `name` is no more. The last one of a closed folder lets
@@ -170,6 +366,9 @@ impl Group {
                 .map(|(name, _)| name.clone())
                 .collect()
         });
+        if let Some((hub, _)) = self.hub.get() {
+            hub.stop();
+        }
         self.unlock();
         *self.ended.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
         self.ended.1.notify_all();
@@ -346,6 +545,49 @@ fn sync(folder: &Path) -> io::Result<()> {
 /// and one still for `idle_ms` milliseconds is closed.
 #[export(blocking)]
 pub fn databases_open(folder: String, most: i64, idle_ms: i64) -> Result<Databases, Failure> {
+    open_folder(folder, most, idle_ms, None)
+}
+
+/// [`databases_open`] for the writer of a replication: it listens at `listen`
+/// for replicas that prove `token`, and each database keeps up to `keep`
+/// bytes of its past log for them, or as many as it is large. With `tls` 1
+/// they connect with TLS, to a server whose certificate chain and key are
+/// the PEM texts `cert` and `key`.
+#[allow(clippy::too_many_arguments)]
+#[export(blocking)]
+pub fn databases_open_writer(
+    folder: String,
+    most: i64,
+    idle_ms: i64,
+    listen: String,
+    token: String,
+    keep: i64,
+    tls: i64,
+    cert: String,
+    key: String,
+) -> Result<Databases, Failure> {
+    let tls = match tls {
+        1 => Some(Arc::new(
+            crate::tls::server_config(&key, &cert).map_err(refused)?,
+        )),
+        _ => None,
+    };
+    let wanted = Wanted {
+        listen,
+        token,
+        keep,
+        tls,
+    };
+    wanted.check()?;
+    open_folder(folder, most, idle_ms, Some(wanted))
+}
+
+fn open_folder(
+    folder: String,
+    most: i64,
+    idle_ms: i64,
+    replication: Option<Wanted>,
+) -> Result<Databases, Failure> {
     let cannot = |e: io::Error| refused(format!("cannot open the databases in `{folder}`: {e}"));
     if folder.is_empty() {
         return Err(refused(
@@ -355,9 +597,10 @@ pub fn databases_open(folder: String, most: i64, idle_ms: i64) -> Result<Databas
     let most = room_for((most > 0).then_some(most as u64))?;
     fs::create_dir_all(&folder).map_err(cannot)?;
     let path = fs::canonicalize(&folder).map_err(cannot)?;
-    let lock = (fs::OpenOptions::new()
+    let mut lock = (fs::OpenOptions::new()
         .create(true)
         .truncate(false)
+        .read(true)
         .write(true))
     .open(path.join("group"))
     .map_err(cannot)?;
@@ -382,6 +625,11 @@ pub fn databases_open(folder: String, most: i64, idle_ms: i64) -> Result<Databas
             }
         }
     }
+    let (graves, buried) = Graves::read(&path).map_err(cannot)?;
+    let id = match &replication {
+        Some(_) => folder_id(&mut lock).map_err(cannot)?,
+        None => [0; 16],
+    };
     let group = Arc::new(Group {
         folder: path,
         lock: Mutex::new(Some(lock)),
@@ -391,14 +639,56 @@ pub fn databases_open(folder: String, most: i64, idle_ms: i64) -> Result<Databas
             names,
             ..State::default()
         }),
+        hub: OnceLock::new(),
+        logs: Mutex::default(),
+        graves: Mutex::new(graves),
         ended: Arc::default(),
     });
+    for (name, id) in buried {
+        // A removal the program did not live to finish.
+        let file = group.path(&name);
+        if group.state().names.contains(&name) && id_of(&file) == Some(id) {
+            delete(&file).map_err(cannot)?;
+            group.state().names.remove(&name);
+        }
+    }
+    if let Some(wanted) = replication {
+        let cannot = |e: io::Error| {
+            refused(format!(
+                "the writer of `{folder}` cannot listen at {}: {e}",
+                wanted.listen
+            ))
+        };
+        let listener = hub::listen(&wanted.listen).map_err(cannot)?;
+        let source = Box::new(Served(Arc::downgrade(&group)));
+        let hub = Hub::new(&listener, id, wanted.token, wanted.tls, source).map_err(cannot)?;
+        let _ = group.hub.set((hub.clone(), wanted.keep as u64));
+        hub.serve(listener).map_err(cannot)?;
+    }
     let (weak, told) = (Arc::downgrade(&group), group.ended.clone());
     std::thread::Builder::new()
         .name("hex-turso-idle".into())
         .spawn(move || close_when_still(&weak, &told))
         .map_err(cannot)?;
     Ok(Databases { group })
+}
+
+/// The id of a folder, in its file `group`: made the first time.
+fn folder_id(file: &mut fs::File) -> io::Result<[u8; 16]> {
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    let id = text.lines().find_map(|l| l.strip_prefix("id "));
+    if let Some(id) = id.and_then(unhex) {
+        return Ok(id);
+    }
+    let mut id = [0u8; 16];
+    (SystemRandom::new().fill(&mut id))
+        .map_err(|_| io::Error::other("no random numbers for the folder's id"))?;
+    file.set_len(0)?;
+    file.rewind()?;
+    file.write_all(format!("id {}\n", hex(&id)).as_bytes())?;
+    file.sync_all()?;
+    Ok(id)
 }
 
 /// Closes still databases until the group ends.
@@ -426,109 +716,141 @@ pub fn databases_lend(
     name: String,
     create: i64,
 ) -> Result<Option<Database>, Failure> {
-    let group = &all.group;
-    let create = create == 1;
-    checked(&name)?;
-    let there = |state: &State| -> Result<(), Failure> {
-        match (create, state.names.contains(&name)) {
-            _ if state.closed => Err(ended()),
-            _ if state.leaving.contains(&name) => {
-                Err(refused(format!("the database \"{name}\" is being removed")))
+    let purpose = if create == 1 { For::Create } else { For::Use };
+    let lent = all.group.lend(&name, purpose)?;
+    Ok(lent.map(|(shared, pin)| Database {
+        shared,
+        pin: Some(Arc::new(pin)),
+    }))
+}
+
+impl Group {
+    fn lend(
+        self: &Arc<Group>,
+        name: &str,
+        purpose: For,
+    ) -> Result<Option<(Arc<Shared>, Pin)>, Failure> {
+        checked(name)?;
+        let there = |state: &State| -> Result<bool, Failure> {
+            let there = state.names.contains(name);
+            if purpose == For::Copy {
+                return Ok(there && !state.closed && !state.leaving.contains(name));
             }
-            (true, true) => Err(refused(format!("there is a database \"{name}\" already"))),
-            (false, false) => Err(missing(&name)),
-            _ => Ok(()),
+            match (purpose == For::Create, there) {
+                _ if state.closed => Err(ended()),
+                _ if state.leaving.contains(name) => {
+                    Err(refused(format!("the database \"{name}\" is being removed")))
+                }
+                (true, true) => Err(refused(format!("there is a database \"{name}\" already"))),
+                (false, false) => Err(missing(name)),
+                _ => Ok(true),
+            }
+        };
+        {
+            let mut state = self.state();
+            if !there(&state)? {
+                return Ok(None);
+            }
+            if let Some(lent) = lend_open(self, &mut state, name, purpose) {
+                return Ok(lent);
+            }
         }
-    };
-    {
-        let mut state = group.state();
-        there(&state)?;
-        if let Some(lent) = lend_open(group, &mut state, &name) {
-            return Ok(lent);
-        }
-    }
-    if !group.room() {
-        return Ok(None);
-    }
-    {
-        let mut state = group.state();
-        // Another call may have been faster.
-        there(&state)?;
-        if state.slots.contains_key(&name) || state.slots.len() >= group.most {
+        if !self.room() {
             return Ok(None);
         }
-        state.slots.insert(name.clone(), Slot::Busy);
+        {
+            let mut state = self.state();
+            // Another call may have been faster.
+            if !there(&state)? || state.slots.contains_key(name) || state.slots.len() >= self.most {
+                return Ok(None);
+            }
+            state.slots.insert(name.to_string(), Slot::Busy);
+        }
+        let opened = self.open_file(name, purpose == For::Create);
+        let mut state = self.state();
+        match opened {
+            Ok(shared) => {
+                state.names.insert(name.to_string());
+                state.slots.insert(
+                    name.to_string(),
+                    Slot::Open(Open {
+                        shared: Arc::new(shared),
+                        pins: 0,
+                        used: Instant::now(),
+                        preparing: false,
+                    }),
+                );
+                // Closed meanwhile: it is still lent, and closes when it is
+                // given back.
+                Ok(lend_open(self, &mut state, name, purpose).flatten())
+            }
+            Err(f) => {
+                drop(state);
+                self.gone(name);
+                Err(f)
+            }
+        }
     }
-    let opened = open_file(&group.path(&name), create);
-    let mut state = group.state();
-    match opened {
-        Ok(shared) => {
-            state.names.insert(name.clone());
-            state.slots.insert(
-                name.clone(),
-                Slot::Open(Open {
-                    shared: Arc::new(shared),
-                    pins: 0,
-                    used: Instant::now(),
-                    preparing: false,
-                }),
-            );
-            // Closed meanwhile: it is still lent, and closes when it is
-            // given back.
-            Ok(lend_open(group, &mut state, &name).flatten())
+
+    fn open_file(&self, name: &str, create: bool) -> Result<Shared, Failure> {
+        let path = &self.path(name);
+        let text = path.display().to_string();
+        let folder = path.parent().unwrap_or(Path::new("."));
+        if create {
+            let cannot = |e: io::Error| refused(format!("cannot create `{text}`: {e}"));
+            let made = !folder.is_dir();
+            fs::create_dir_all(folder).map_err(cannot)?;
+            if made {
+                sync(folder.parent().unwrap_or(folder)).map_err(cannot)?;
+            }
+            // What is left of a database removed halfway is not this one's.
+            delete(path).map_err(cannot)?;
         }
-        Err(f) => {
-            drop(state);
-            group.gone(&name);
-            Err(f)
+        let log = (self.log(name))
+            .map_err(|e| refused(format!("cannot keep the log of `{text}`: {e}")))?;
+        let many = OfMany {
+            log,
+            hub: self.hub.get().map(|(hub, _)| hub.clone()),
+            name: name.to_string(),
+        };
+        let shared = open_shared(&text, text.clone(), false, true, None, Some(many))?;
+        if create {
+            // The new file's place in its folder is on the disk as well.
+            sync(folder).map_err(|e| refused(format!("cannot create `{text}`: {e}")))?;
         }
+        Ok(shared)
     }
 }
 
 /// Lends the database of a slot: `Some(None)` to wait for it, and `None`
 /// when it has no slot.
-fn lend_open(group: &Arc<Group>, state: &mut State, name: &str) -> Option<Option<Database>> {
-    let prepared = state.prepared.contains(name);
+fn lend_open(
+    group: &Arc<Group>,
+    state: &mut State,
+    name: &str,
+    purpose: For,
+) -> Option<Option<(Arc<Shared>, Pin)>> {
+    // A copy prepares nothing, and waits for nobody who does.
+    let ready = purpose == For::Copy || state.prepared.contains(name);
     let open = match state.slots.get_mut(name)? {
-        Slot::Open(open) if prepared || !open.preparing => open,
+        Slot::Open(open) if ready || !open.preparing => open,
         _ => return Some(None),
     };
     open.pins += 1;
     open.used = Instant::now();
-    open.preparing = !prepared;
-    Some(Some(Database {
-        shared: open.shared.clone(),
-        pin: Some(Arc::new(Pin {
-            group: group.clone(),
-            name: name.to_string(),
-            prepares: AtomicBool::new(!prepared),
-        })),
-    }))
-}
-
-fn open_file(path: &Path, create: bool) -> Result<Shared, Failure> {
-    let text = path.display().to_string();
-    let folder = path.parent().unwrap_or(Path::new("."));
-    if create {
-        let cannot = |e: io::Error| refused(format!("cannot create `{text}`: {e}"));
-        let made = !folder.is_dir();
-        fs::create_dir_all(folder).map_err(cannot)?;
-        if made {
-            sync(folder.parent().unwrap_or(folder)).map_err(cannot)?;
-        }
-        // What is left of a database removed halfway is not this one's.
-        delete(path).map_err(cannot)?;
+    if !ready {
+        open.preparing = true;
     }
-    let shared = open_shared(&text, text.clone(), false, true, None, true)?;
-    if create {
-        // The new file's place in its folder is on the disk as well.
-        sync(folder).map_err(|e| refused(format!("cannot create `{text}`: {e}")))?;
-    }
-    Ok(shared)
+    let pin = Pin {
+        group: group.clone(),
+        name: name.to_string(),
+        prepares: AtomicBool::new(!ready),
+    };
+    Some(Some((open.shared.clone(), pin)))
 }
 
 /// Deletes the files of a database, its own first: without it, the others
-/// are nobody's, and [`open_file`] deletes them before it makes a new one.
+/// are nobody's, and [`Group::open_file`] deletes them before it makes a new one.
 fn delete(path: &Path) -> io::Result<()> {
     let name = |end: &str| {
         let mut p = path.as_os_str().to_owned();
@@ -585,6 +907,10 @@ pub fn databases_remove(all: &Databases, name: String, stay: i64) -> Result<i64,
         let mut state = group.state();
         if stay == 1 {
             state.leaving.remove(&name);
+            drop(state);
+            if let Some(log) = group.followed(&name) {
+                log.leaves(false);
+            }
             return Ok(0);
         }
         if state.closed {
@@ -593,7 +919,14 @@ pub fn databases_remove(all: &Databases, name: String, stay: i64) -> Result<i64,
         if !state.names.contains(&name) {
             return Err(missing(&name));
         }
-        state.leaving.insert(name.clone());
+        if state.leaving.insert(name.clone()) {
+            // A copy on its way to a replica is not waited for.
+            drop(state);
+            if let Some(log) = group.followed(&name) {
+                log.leaves(true);
+            }
+            state = group.state();
+        }
         match state.slots.get(&name) {
             Some(Slot::Busy) => return Ok(0),
             Some(Slot::Open(open)) if open.pins > 0 => return Ok(0),
@@ -603,14 +936,41 @@ pub fn databases_remove(all: &Databases, name: String, stay: i64) -> Result<i64,
     };
     end(slot);
     let path = group.path(&name);
-    let deleted = delete(&path).and_then(|()| sync(path.parent().unwrap_or(&group.folder)));
+    let graves = || group.graves.lock().unwrap_or_else(|e| e.into_inner());
+    // The id replicas know it by, if it was ever replicated. Noted before
+    // anything is deleted: a program that ends in between finishes it when it
+    // starts again.
+    let id = id_of(&path);
+    let noted = id.map_or(Ok(()), |id| graves().note(false, id, &name));
+    let deleted = noted
+        .and_then(|()| delete(&path))
+        .and_then(|()| sync(path.parent().unwrap_or(&group.folder)));
+    let gone = !path.exists();
+    if let (Some(id), false) = (id, gone) {
+        let _ = graves().note(true, id, &name);
+    }
+    let log = {
+        let mut logs = group.logs();
+        match gone {
+            // The next of the name has a log of its own.
+            true => logs.remove(&name),
+            false => logs.get(&name).cloned(),
+        }
+    };
     {
         let mut state = group.state();
-        if !path.exists() {
+        if gone {
             state.names.remove(&name);
             state.prepared.remove(&name);
         }
         state.leaving.remove(&name);
+    }
+    if let Some(log) = log.and_then(|log| log.upgrade()) {
+        if gone {
+            log.remove();
+        } else {
+            log.leaves(false);
+        }
     }
     group.gone(&name);
     match deleted {
@@ -654,6 +1014,7 @@ pub fn databases_count(all: &Databases) -> Counted {
         databases: state.names.len() as i64,
         opened: open(false),
         used: open(true),
+        replicas: (all.group.hub.get()).map_or(0, |(hub, _)| hub.connected()) as i64,
     }
 }
 

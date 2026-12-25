@@ -53,14 +53,12 @@ use turso_sync_engine::server_proto::{
 };
 use turso_sync_engine::types::{Coro, DatabaseTapeOperation};
 
+use super::hub::WINDOW;
 use super::replication::{
-    greet, greeted, hex, proof, proves, receive, send, settled, Message, Stream, HEADER,
+    greet, greeted, hex, proof, proves, receive, send, send_on, settled, Message, Place, Stream,
+    HEADER,
 };
 use super::Opened;
-
-/// Where a replica is: the writer's id, a generation of its log, and an
-/// offset in it.
-pub(crate) type Place = ([u8; 16], u64, u64);
 
 /// The table of a replica's place, in its own file.
 pub(crate) const PLACE_TABLE: &str = "hex_replication";
@@ -70,7 +68,7 @@ const LONGEST: Duration = Duration::from_secs(5);
 /// The first wait, doubled at each try that fails.
 const SHORTEST: Duration = Duration::from_millis(100);
 /// How long a writer may be silent before the replica takes it for gone:
-/// an idle writer says where it is every second ([`super::replication::BEAT`]).
+/// an idle writer says that it is there every second.
 /// A replica suspended with its machine wakes with a connection that may
 /// be dead or stalled; it is given up this soon.
 pub(crate) const SILENT: Duration = Duration::from_secs(3);
@@ -87,6 +85,50 @@ pub(crate) const FIRST_REACH: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(30)
 };
+
+/// The stream of the only database this replica follows, and its name on the
+/// writer: a writer of one database gives it none.
+const STREAM: u32 = 1;
+const NAME: &str = "";
+
+/// A connection on which one database is followed. What came is told to the
+/// writer as dealt with when the next message is asked for, so that it has
+/// no more under way than the replica keeps up with.
+pub(crate) struct Line {
+    stream: Box<dyn Stream>,
+    took: u64,
+}
+
+impl Line {
+    pub(crate) fn receive(&mut self) -> io::Result<Message> {
+        // Not for each commit.
+        if self.took >= WINDOW / 4 {
+            send_on(&mut self.stream, STREAM, &Message::Took(self.took))?;
+            self.took = 0;
+        }
+        let message = receive(&mut self.stream)?;
+        match &message {
+            Message::Frames { bytes, .. } | Message::Piece(bytes) => {
+                self.took += bytes.len() as u64
+            }
+            _ => {}
+        }
+        Ok(message)
+    }
+}
+
+/// Why a writer ended the stream of its only database.
+pub(crate) fn ended(message: &Message) -> Option<String> {
+    match message {
+        Message::Unknown | Message::Removed => Some(
+            "it serves the databases of a folder (`Turso.Databases`), and `Turso.connect` follows \
+             a writer of one database"
+                .into(),
+        ),
+        Message::Lost(why) => Some(why.clone()),
+        _ => None,
+    }
+}
 
 /// The client side of a replica's connection, when it is TLS.
 pub(crate) struct Trust {
@@ -195,23 +237,27 @@ impl Follow {
 
     /// Connects to the writer, proves the token and says where the replica
     /// is: the connection, and the writer's id.
-    pub(crate) fn reach(&self, at: Option<Place>) -> io::Result<(Box<dyn Stream>, [u8; 16])> {
+    pub(crate) fn reach(&self, at: Option<Place>) -> io::Result<(Line, [u8; 16])> {
         let tcp = self.dial(Duration::from_secs(5), SILENT, Duration::from_secs(30))?;
         *self.socket.lock().unwrap_or_else(|e| e.into_inner()) = Some(tcp.try_clone()?);
         if self.stopped.load(Ordering::SeqCst) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "closed"));
         }
         let (mut stream, writer) = self.introduce(tcp)?;
-        send(&mut stream, &Message::From(at))?;
-        Ok((stream, writer))
+        let follow = Message::Follow {
+            name: NAME.into(),
+            at,
+        };
+        send_on(&mut stream, STREAM, &follow)?;
+        Ok((Line { stream, took: 0 }, writer))
     }
 
     /// Asks the writer where it is, on a connection of its own.
     fn ask(&self) -> io::Result<Place> {
-        let (mut stream, writer) = self.introduce(self.dial(CHECK, CHECK, CHECK)?)?;
-        send(&mut stream, &Message::Where)?;
+        let (mut stream, _) = self.introduce(self.dial(CHECK, CHECK, CHECK)?)?;
+        send(&mut stream, &Message::Where { name: NAME.into() })?;
         match receive(&mut stream)? {
-            Message::At { generation, offset } => Ok((writer, generation, settled(offset))),
+            Message::Answer(Some(at)) => Ok(at),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("the writer answered where it is with {other:?}"),
@@ -505,12 +551,7 @@ pub(crate) fn read_place(
 /// log of the file there before is removed. A database open on the old
 /// files keeps them, without their names. Should the program stop in
 /// between, `app.db` is missing, or has no place, and a copy is taken again.
-pub(crate) fn take_copy(
-    stream: &mut Box<dyn Stream>,
-    path: &Path,
-    database: u64,
-    wal: u64,
-) -> io::Result<()> {
+pub(crate) fn take_copy(stream: &mut Line, path: &Path, database: u64, wal: u64) -> io::Result<()> {
     let name = |end: &str| {
         let mut p = path.as_os_str().to_owned();
         p.push(end);
@@ -541,16 +582,18 @@ pub(crate) fn take_copy(
     fs::rename(name(".copy"), path)
 }
 
-fn receive_copy(stream: &mut Box<dyn Stream>, files: [(u64, PathBuf); 2]) -> io::Result<()> {
+fn receive_copy(stream: &mut Line, files: [(u64, PathBuf); 2]) -> io::Result<()> {
     for (len, file) in files {
         let mut out = fs::File::create(&file)?;
         let mut got = 0u64;
         while got < len {
-            let Message::Piece(piece) = receive(stream)? else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "the writer's copy was cut short",
-                ));
+            let piece = match stream.receive()? {
+                Message::Piece(piece) => piece,
+                Message::Beat => continue,
+                other => {
+                    let why = ended(&other).unwrap_or_else(|| "it was cut short".into());
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+                }
             };
             got += piece.len() as u64;
             io::Write::write_all(&mut out, &piece)?;
@@ -566,7 +609,7 @@ fn renew(
     follow: &Follow,
     opened: &Opened,
     path: &str,
-    stream: &mut Box<dyn Stream>,
+    stream: &mut Line,
     (generation, database, wal): (u64, u64, u64),
 ) -> Result<(), String> {
     let Some((writer, _, _)) = follow.state().at else {
@@ -691,7 +734,7 @@ pub(crate) fn follow(
     follow: Arc<Follow>,
     opened: Arc<Opened>,
     path: String,
-    stream: Option<Box<dyn Stream>>,
+    stream: Option<Line>,
 ) -> io::Result<()> {
     std::thread::Builder::new()
         .name("hex-turso-follow".into())
@@ -699,7 +742,7 @@ pub(crate) fn follow(
     Ok(())
 }
 
-fn run(follow: &Follow, opened: &Opened, path: &str, mut stream: Option<Box<dyn Stream>>) {
+fn run(follow: &Follow, opened: &Opened, path: &str, mut stream: Option<Line>) {
     let mut wait = SHORTEST;
     loop {
         if follow.stopped.load(Ordering::SeqCst) {
@@ -742,7 +785,7 @@ fn run(follow: &Follow, opened: &Opened, path: &str, mut stream: Option<Box<dyn 
             }
             continue;
         };
-        match receive(connection) {
+        match connection.receive() {
             Ok(Message::Frames {
                 generation,
                 start,
@@ -765,12 +808,18 @@ fn run(follow: &Follow, opened: &Opened, path: &str, mut stream: Option<Box<dyn 
                 wait = SHORTEST;
                 follow.heard(Some((generation, settled(offset))))
             }
+            Ok(Message::Beat) => follow.heard(None),
             Ok(Message::Refused(why)) => {
                 stop_following(follow, why);
                 return;
             }
+            Ok(message @ (Message::Unknown | Message::Removed)) => {
+                stop_following(follow, ended(&message).unwrap_or_default());
+                return;
+            }
             // Behind what the writer keeps.
             Ok(Message::Copy {
+                writer: _,
                 generation,
                 database,
                 wal,
