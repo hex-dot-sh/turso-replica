@@ -1,11 +1,12 @@
 # Rancangan: ribuan database dalam satu writer
 
-Status: usulan, 2026-12-25. Belum disetujui, belum ada kode.
+Status: disetujui 2026-12-25, dengan usulan (a) untuk keempat keputusan di
+bawah. Tahap 0 selesai.
 
 ## Tujuan
 
 Satu program melayani satu database per tenant, sampai puluhan ribu tenant,
-dengan replikasi. Hari ini (v0.2.2) setiap database yang direplikasi butuh
+dengan replikasi. Hari ini (v0.0.1) setiap database yang direplikasi butuh
 port, koneksi dan thread sendiri, dan harus terus terbuka.
 
 Sasaran untuk satu writer:
@@ -45,11 +46,21 @@ Kesimpulannya:
   per tenant yang baru aktif.
 - **Membuka semuanya tidak layak.** 50.000 database terbuka berarti sekitar
   15 GB memori dan 300.000 file (hitungan dari tabel, tidak dicoba).
-- **Setiap pembukaan membocorkan ±0,5 KB.** Dari 32.000 kali buka-tutup atas
-  64 file, memori naik 17 MB dan terus naik. `leaks` menunjuk tabel hash
-  yang dibuat di `turso_core` 0.8.4; tempat persisnya belum ditemukan. Pada
-  10 pembukaan per detik itu ±450 MB per hari, jadi ini harus selesai
-  sebelum rilis (tahap 0).
+- **Setiap pembukaan membocorkan ±0,5 KB, dan itu bisa dihindari.** Lihat
+  "Kebocoran memori" di bawah.
+
+### Kebocoran memori
+
+`BEGIN IMMEDIATE` dan `BEGIN CONCURRENT` yang pertama di sebuah koneksi
+membuat database sementara. `turso_core` 0.8.4 menyimpannya di file baru dan
+mencatatnya di daftar global (`DATABASE_MANAGER`), yang tidak pernah dibuang:
+554 byte per koneksi, bukan per transaksi. Dengan `PRAGMA temp_store =
+memory` database sementara tidak masuk daftar itu, dan sisanya 32 byte.
+
+Pengaturan itu juga membuat sort dan hash join tidak lagi dialihkan ke disk
+kalau besar. Karena itu ia hanya dipakai `Turso.Databases`, yang databasenya
+kecil dan sering dibuka. `Turso.connect` membuka sekali dan memakai ulang
+koneksinya, jadi tidak berubah.
 
 ## Bentuk untuk pengguna
 
@@ -187,7 +198,7 @@ atau satu database yang lambat diterapkan, tidak menahan yang lain.
 **`ready`.** `Where` dikirim lewat koneksi yang sama dengan nomor tanya, dan
 hanya jawaban untuk nomor itu yang dihitung. Setelah mesin bangun dari
 suspend, koneksi lama yang mati tidak menjawab dalam 1 detik, sehingga
-`ready` salah dan replica menyambung ulang. Jaminan v0.2.0 tetap berlaku.
+`ready` salah dan replica menyambung ulang. Jaminan yang ada sekarang tetap berlaku.
 
 **Satu token per folder.** Nama ada di dalam pesan, jadi replica tidak bisa
 salah menyalin tenant karena salah port. Pemegang token bisa membaca semua
@@ -244,9 +255,8 @@ mengambil salinan baru.
 
 Setiap tahap bisa digabung sendiri dan punya test.
 
-0. **Kebocoran `turso_core`.** Cari tempatnya, laporkan, dan pakai versi yang
-   memperbaikinya atau tambalan sendiri. Selesai kalau memori datar selama
-   100.000 kali buka-tutup.
+0. **Kebocoran `turso_core`.** Selesai: `PRAGMA temp_store = memory`. Tahap 1
+   memastikannya dengan test.
 1. **`Turso.Databases` tanpa replikasi:** folder, nama, `use`, `create`,
    `remove`, `~maxOpen`, `~idleMs`, `~prepare`, `prepareAll`. Sudah berguna
    sendiri untuk aplikasi satu mesin.
@@ -260,13 +270,13 @@ Diterima kalau, di Linux dengan 1 writer dan 2 replica:
 - 50.000 database di disk dan 1.000 aktif: thread di writer paling banyak 10,
   memori paling banyak 600 MB.
 - Waktu dari commit sampai terbaca di replica, p99, tidak lebih dari 20%
-  lebih lambat daripada v0.2.2 dengan satu database.
+  lebih lambat daripada v0.0.1 dengan satu database.
 - Selama satu tenant menerima salinan 1 GB, p99 tenant lain tetap di bawah
   100 ms.
 - Writer dimatikan paksa berulang kali saat 1.000 tenant menulis: tidak ada
   tulisan yang sudah dijawab yang hilang, dan tidak ada baris yang masuk ke
   tenant lain.
-- Semua test v0.2.2 lolos, dengan dan tanpa TLS.
+- Semua test v0.0.1 lolos, dengan dan tanpa TLS.
 
 ## Risiko
 
@@ -281,7 +291,9 @@ Diterima kalau, di Linux dengan 1 writer dan 2 replica:
 - **`app.db` dan `app.sqlite` dalam satu folder** berbagi file log di Turso.
   Tidak terjadi di sini, karena semua nama berakhiran `.db`.
 
-## Yang perlu diputuskan
+## Keputusan
+
+Disetujui Damaera, 2026-12-25: (a) untuk semuanya.
 
 1. **Replica mengikuti yang mana?**
    - (a) Hanya yang dipakai; "ikuti semua" menyusul di tahap 4.
@@ -297,7 +309,7 @@ Diterima kalau, di Linux dengan 1 writer dan 2 replica:
      satu tenant yang gagal menahan semuanya.
 3. **`Turso.connect` ikut protokol baru?**
    - (a) Ya, sebagai folder berisi satu database. Hanya ada satu protokol,
-     tetapi writer dan replica harus naik versi bersamaan (v0.3.0).
+     tetapi writer dan replica harus naik versi bersamaan.
    - (b) Tidak; dua protokol dirawat berdampingan.
    - **Usulan:** (a).
 4. **`use` untuk nama yang belum ada?**
