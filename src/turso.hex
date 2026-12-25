@@ -393,3 +393,217 @@ pub let replication = (db: t): option<status> => {
     stopped: textAt(row, 9),
   })
 }
+
+/** Many databases in one folder, a file each, such as one for each tenant: opened when they are used, and closed when they are still. */
+pub module Databases = {
+  /** A folder of databases, from `connect`. */
+  pub opaque type t = {
+    native: Native.databases,
+    prepare: option<Sqlite.t => result<unit, Sql.sqlError>>,
+  }
+
+  /** What `status` gives: how many databases there are, how many of them are open, and how many are in use. */
+  pub type status = {databases: int, opened: int, used: int}
+
+  // As long as a call waits for a database that others have.
+  let patience = 30000
+
+  // Asks `again` until it gives something, a little later each time, or
+  // `None` when it did not within `patience`. It waits here and not in the
+  // native call, which would keep a worker that whoever has the database may
+  // need.
+  let until = (
+    again: () => result<option<'a>, Native.failure>,
+  ): result<option<'a>, Sql.sqlError> => {
+    let mut waited = 0
+    let mut wait = 1
+    let mut found = None
+    while found->Option.isNone && waited < patience {
+      switch again() {
+      | Ok(Some(x)) => found = Some(x)
+      | Ok(None) => {
+        Task.sleep(~ms=wait)
+        waited = waited + wait
+        wait = Math.min(wait * 2, 20)
+      }
+      | Error(f) => return Error(failed(f))
+      }
+    }
+    Ok(found)
+  }
+
+  // The database, prepared if this is its first use since the program began.
+  let lend = (
+    all: t,
+    name: string,
+    create: bool,
+  ): result<Sqlite.t, Sql.sqlError> => {
+    let flag = if create { 1i64 } else { 0i64 }
+    let Some(lent) =
+      until(() => Native.databasesLend(all.native, name, flag))? else {
+      return Error(
+        Sql.Connection(
+          `"${name}" could not be opened within 30 s: as many databases as ~maxOpen are in use, or its ~prepare has not ended`,
+        ),
+      )
+    }
+    let db = database(lent, false)
+    if Native.databasesPrepares(lent) == 1i64 {
+      switch all.prepare {
+      | Some(prepare) => prepare(db)?
+      | None => ()
+      }
+      let _ = Native.databasesPrepared(lent)
+    }
+    Ok(db)
+  }
+
+  /**
+  `connect(folder, ~prepare=?, ~maxOpen=?, ~idleMs=300000)` opens the folder of databases `folder`, making it when it is not there. The databases in it are opened as they are used, so this is as quick for ten thousand as for ten.
+
+  `~prepare` runs on each database the first time it is used after the program starts, before anyone else gets it: it is the place for `Query.migrate`. When it fails, that `use` fails with its error, and the next one tries again; other databases do not notice.
+
+  At most `~maxOpen` databases are open at once, 1000 unless given, or fewer when the system lets the program open fewer files. When one more is needed, the one that has been still the longest is closed; when all are in use, `use` waits up to 30 s. A database still for `~idleMs` milliseconds is closed. Opening one again takes a few milliseconds.
+
+  The databases are in MVCC mode, as `Turso.connect`'s. They keep temporary tables and large sorts in memory. One program at a time opens a folder.
+
+  ## Examples
+
+  ```hex ignore
+  let tenants = Turso.Databases.connect("data/tenants", ~prepare=db => db->Query.migrate(schema))?
+  tenants->Turso.Databases.create("acme")?
+  let notes = tenants->Turso.Databases.use("acme", db => db->Query.all(notes))?
+  ```
+  */
+  pub let connect = (
+    folder: string,
+    ~prepare: option<Sqlite.t => result<unit, Sql.sqlError>>=?,
+    ~maxOpen: option<int>=?,
+    ~idleMs: int=300000,
+  ): result<t, Sql.sqlError> => {
+    let most = switch maxOpen {
+    | Some(n) if n < 1 =>
+      return Error(
+        Sql.Connection(`~maxOpen is ${n}; at least 1 database has to be open`),
+      )
+    | Some(n) => I64.fromInt(n)
+    | None => 0i64
+    }
+    switch Native.databasesOpen(folder, most, I64.fromInt(idleMs)) {
+    | Ok(native) => Ok({native, prepare})
+    | Error(f) => Error(failed(f))
+    }
+  }
+
+  /**
+  `use(all, name, f)` gives `f` the database `name`, opening it when it is not open, and returns what `f` does. The database stays open while `f` runs, and for as long as anything keeps it.
+
+  It is an `Error` when there is no such database: `use` makes none, so a wrong name, as from a request, leaves nothing behind. `has` tells beforehand.
+  */
+  pub let use = (
+    all: t,
+    name: string,
+    f: Sqlite.t => result<'a, Sql.sqlError>,
+  ): result<'a, Sql.sqlError> => {
+    let db = lend(all, name, false)?
+    f(db)
+  }
+
+  /** `has(all, name)` is whether there is a database `name`. */
+  pub let has = (all: t, name: string): bool =>
+    Native.databasesHas(all.native, name) == 1i64
+
+  let removed = (all: t, name: string): result<unit, Sql.sqlError> => {
+    let done =
+      until(
+        () =>
+          Native.databasesRemove(all.native, name, 0i64)
+          ->Result.map(n => if n == 1i64 { Some() } else { None }),
+      )?
+    switch done {
+    | Some(_) => Ok()
+    | None => {
+      let _ = Native.databasesRemove(all.native, name, 1i64)
+      Error(
+        Sql.Connection(
+          `"${name}" was not removed: it has been in use for 30 s`,
+        ),
+      )
+    }
+    }
+  }
+
+  /**
+  `create(all, name)` makes the database `name` and prepares it. A name is 1 to 64 of `a-z`, `0-9`, `-` and `_`, beginning with a letter or a digit. It is an `Error` when there is one already; when `~prepare` fails, that is the `Error`, and there is no database.
+  */
+  pub let create = (all: t, name: string): result<unit, Sql.sqlError> => {
+    let had = has(all, name)
+    switch lend(all, name, true)->Result.map(_ => ()) {
+    | Ok(_) => Ok()
+    | Error(e) => {
+      if !had && has(all, name) { let _ = removed(all, name) }
+      Error(e)
+    }
+    }
+  }
+
+  /**
+  `remove(all, name)` deletes the database `name`. Nobody new gets it from then on; it waits up to 30 s for those who have it, and is an `Error` when they still do, or when there is no such database.
+  */
+  pub let remove = (all: t, name: string): result<unit, Sql.sqlError> =>
+    removed(all, name)
+
+  /** `names(all, ~after="", ~limit=100)` is the names of the databases in order, the first `limit` after `after`. */
+  pub let names = (all: t, ~after: string="", ~limit: int=100): array<string> =>
+    Native.databasesNames(all.native, after, I64.fromInt(limit))
+
+  /**
+  `prepareAll(all, ~atOnce=8)` runs `~prepare` on every database that has not been used since the program started, `atOnce` at a time, as after a deploy that changes the schema. It returns the databases it failed on, each with why; the others are done.
+  */
+  pub let prepareAll = (
+    all: t,
+    ~atOnce: int=8,
+  ): array<(string, Sql.sqlError)> => {
+    let last = Shared.make("")
+    let failures = Shared.make([])
+    let next = (): option<string> => last->Shared.modify((mut at) => {
+      let name = names(all, ~after=at, ~limit=1)->Array.at(0)
+      at = name->Option.getOr(at)
+      name
+    })
+    Task.scope(s => {
+      for _ in 1 to Math.max(atOnce, 1) {
+        s->Task.spawn(() => {
+          let mut name = next()
+          while name->Option.isSome {
+            let at = name->Option.getOr("")
+            switch use(all, at, _ => Ok()) {
+            // One removed meanwhile has nothing to prepare.
+            | Error(e) if has(all, at) => {
+              let _ = failures->Shared.update(f => f->Array.concat([(at, e)]))
+            }
+            | _ => ()
+            }
+            name = next()
+          }
+        })
+      }
+    })
+    failures->Shared.get
+  }
+
+  /** `status(all)` counts the databases. */
+  pub let status = (all: t): status => {
+    let c = Native.databasesCount(all.native)
+    {
+      databases: I64.toInt(c.databases),
+      opened: I64.toInt(c.opened),
+      used: I64.toInt(c.used),
+    }
+  }
+
+  /** `close(all)` closes the databases: those in use when they are given back, the others now. */
+  pub let close = (all: t): unit => {
+    let _ = Native.databasesClose(all.native)
+  }
+}

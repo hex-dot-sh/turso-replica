@@ -1,7 +1,7 @@
 # Rancangan: ribuan database dalam satu writer
 
 Status: disetujui 2026-12-25, dengan usulan (a) untuk keempat keputusan di
-bawah. Tahap 0 selesai.
+bawah. Tahap 0 dan 1 selesai; yang berikutnya tahap 2.
 
 ## Tujuan
 
@@ -90,11 +90,12 @@ Di replica hanya `~replication` yang berbeda:
 |---|---|
 | `connect(folder, ...)` | membuka folder; database di dalamnya belum dibuka |
 | `use(name, f)` | membuka database kalau belum terbuka, lalu menjalankan `f` |
+| `has(name)` | apakah database itu ada, misalnya untuk menjawab 404 |
 | `create(name)` | membuat database; error kalau sudah ada. Hanya di writer |
-| `remove(name)` | menghapus database di sini dan di replica. Hanya di writer |
+| `remove(name)` | menunggu yang memakai, lalu menghapus database di sini dan di replica. Hanya di writer |
 | `names(~after=?, ~limit=?)` | nama database, terurut, sehalaman demi sehalaman |
-| `prepareAll(~atOnce=8)` | menjalankan `~prepare` untuk semua database |
-| `status()` | jumlah terbuka, jumlah replica, dan yang tertinggal |
+| `prepareAll(~atOnce=8)` | menjalankan `~prepare` untuk semua database, dan memberi yang gagal |
+| `status()` | jumlah database, yang terbuka dan yang dipakai; dengan replikasi juga replica dan yang tertinggal |
 | `close()` | menutup semuanya |
 
 Aturannya:
@@ -256,10 +257,12 @@ mengambil salinan baru.
 Setiap tahap bisa digabung sendiri dan punya test.
 
 0. **Kebocoran `turso_core`.** Selesai: `PRAGMA temp_store = memory`. Tahap 1
-   memastikannya dengan test.
-1. **`Turso.Databases` tanpa replikasi:** folder, nama, `use`, `create`,
-   `remove`, `~maxOpen`, `~idleMs`, `~prepare`, `prepareAll`. Sudah berguna
-   sendiri untuk aplikasi satu mesin.
+   memastikannya dengan test: memori tetap ±19 MB selama 100.000 kali
+   buka-tutup (macOS arm64, 2026-12-25).
+1. **`Turso.Databases` tanpa replikasi.** Selesai: folder, nama, `use`, `has`,
+   `create`, `remove`, `~maxOpen`, `~idleMs`, `~prepare`, `prepareAll`. Berguna
+   sendiri untuk aplikasi satu mesin. Daftar `removed` dan id folder baru
+   dibuat di tahap 2, karena hanya replica yang membutuhkannya.
 2. **Protokol versi 3 dan writer:** satu port, koneksi bersama, giliran,
    batas 1 MB, mesin terpisah dari log.
 3. **Replica:** ikuti yang dipakai, pekerja, `ready`, penghapusan.

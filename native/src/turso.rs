@@ -45,9 +45,11 @@ use turso_core::{
 
 use crate::values::{counted, inserts, path_of, Answer, Failure, Value};
 
+mod databases;
 mod replica;
 mod replication;
 
+use databases::Pin;
 use replica::Follow;
 use replication::{Log, Serving, WriterIo};
 
@@ -274,6 +276,8 @@ struct Shared {
     writer: Option<Writer>,
     /// A replica of a replication: what it follows, and how far.
     follow: Option<Arc<Follow>>,
+    /// One of the many databases of a folder ([`databases`]).
+    many: bool,
 }
 
 struct Writer {
@@ -324,6 +328,8 @@ fn free_writer(shared: &Shared) {
 #[opaque]
 pub struct Database {
     shared: Arc<Shared>,
+    /// Of a database of a folder: keeps it open while the program has it.
+    pin: Option<Arc<Pin>>,
 }
 
 /// One connection inside a transaction, from `begin`. Dropped without
@@ -335,6 +341,8 @@ pub struct Transaction {
     /// Whether foreign keys are off on the connection while it runs, for
     /// a migration (`beginMigration`).
     migration: bool,
+    /// As [`Database::pin`]; dropped after the connection is given back.
+    _pin: Option<Arc<Pin>>,
 }
 
 struct Held {
@@ -377,6 +385,16 @@ fn open_connection(shared: &Shared) -> Result<Connection, Failure> {
     if shared.writer.is_some() {
         // Each frame names its tables, for the replicas.
         connection.inner.set_portable_logical_changes_enabled(true);
+    }
+    if shared.many {
+        // The first write of a connection makes a temporary database. In a
+        // file, turso 0.8.4 notes it in a list of the process's and never
+        // takes it out (some 500 bytes), and these databases open and
+        // close all day. In memory it is not noted. The price: a sort too
+        // large for memory does not go to a file.
+        connection
+            .execute_batch("PRAGMA temp_store = memory")
+            .map_err(failure)?;
     }
     // As `Sqlite`'s: references and `on delete` hold.
     connection.execute_batch(KEYS_ON).map_err(failure)?;
@@ -935,6 +953,23 @@ fn open(url: &str, mvcc: bool, role: Option<Role>) -> Result<Database, Failure> 
         }
         return open_replica(&path, follow);
     }
+    let shared = open_shared(url, path, read_only, mvcc, replication, false)?;
+    Ok(Database {
+        shared: Arc::new(shared),
+        pin: None,
+    })
+}
+
+/// Opens the database file at `path`, which `url` named; `many` for one of
+/// the many databases of a folder.
+fn open_shared(
+    url: &str,
+    path: String,
+    read_only: bool,
+    mvcc: bool,
+    replication: Option<Wanted>,
+    many: bool,
+) -> Result<Shared, Failure> {
     let mut listener = None;
     let mut log = None;
     if let Some(wanted) = &replication {
@@ -967,6 +1002,11 @@ fn open(url: &str, mvcc: bool, role: Option<Role>) -> Result<Database, Failure> 
     let database =
         open_database(&path, read_only, log.clone()).map_err(|e| not_opened(&path, e))?;
     let mut shared = shared_of(Arc::new(Opened::new(database)), mvcc, None);
+    if many {
+        shared.many = true;
+        // Thousands of them: each keeps few connections.
+        shared.most = 2;
+    }
     if let Some(log) = &log {
         // Marks the connections; the address is known once it serves.
         shared.writer = Some(Writer {
@@ -1023,9 +1063,7 @@ fn open(url: &str, mvcc: bool, role: Option<Role>) -> Result<Database, Failure> 
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(first);
-    Ok(Database {
-        shared: Arc::new(shared),
-    })
+    Ok(shared)
 }
 
 /// Why the file at `path` did not open.
@@ -1072,6 +1110,7 @@ fn shared_of(opened: Arc<Opened>, mvcc: bool, follow: Option<Arc<Follow>>) -> Sh
         written: Condvar::new(),
         writer: None,
         follow,
+        many: false,
     }
 }
 
@@ -1220,6 +1259,7 @@ fn open_replica(path: &str, follow: Box<Follow>) -> Result<Database, Failure> {
         .push(first);
     Ok(Database {
         shared: Arc::new(shared),
+        pin: None,
     })
 }
 
@@ -1575,6 +1615,7 @@ fn begin(db: &Database, migration: bool) -> Result<Transaction, Failure> {
             lost: None,
         }),
         migration,
+        _pin: db.pin.clone(),
     })
 }
 
@@ -1695,19 +1736,26 @@ pub fn turso_finish(tx: &Transaction, commit: i64) -> Result<i64, Failure> {
 }
 
 /// Closes the idle connections; the others close when they come back. A
-/// writer first sends its replicas what is left of its log.
+/// writer first sends its replicas what is left of its log. One of the many
+/// databases of a folder is the folder's to close: here nothing happens.
 #[export(blocking)]
 pub fn turso_close(db: &Database) -> i64 {
-    let mut idle = db.shared.idle.lock().unwrap_or_else(|e| e.into_inner());
-    db.shared.closed.store(true, Ordering::SeqCst);
-    idle.clear();
-    if let Some(writer) = &db.shared.writer {
-        replication::stop(&writer.log, writer.at, writer.serving.as_deref());
-    }
-    if let Some(follow) = &db.shared.follow {
-        follow.stop();
+    if db.pin.is_none() {
+        close_shared(&db.shared);
     }
     0
+}
+
+fn close_shared(shared: &Shared) {
+    let mut idle = shared.idle.lock().unwrap_or_else(|e| e.into_inner());
+    shared.closed.store(true, Ordering::SeqCst);
+    idle.clear();
+    if let Some(writer) = &shared.writer {
+        replication::stop(&writer.log, writer.at, writer.serving.as_deref());
+    }
+    if let Some(follow) = &shared.follow {
+        follow.stop();
+    }
 }
 
 #[cfg(test)]

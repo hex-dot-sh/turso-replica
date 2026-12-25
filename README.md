@@ -35,6 +35,28 @@ The engine is built from source by `hex build`, so it needs [Rust](https://rustu
 - **One program at a time opens a file.** Another gets a `Sql.Connection` error. The tasks of one program share it.
 - **Migrations.** `hex db generate` writes them, and `Query.migrate` runs them when the program starts. `hex db migrate` and `hex db push` open a file with SQLite, not with Turso, so do not use them on a file in MVCC mode.
 
+## Many databases
+
+One database for each tenant, as many as the disk holds: a folder of files, each opened when it is used and closed when it has been still for a while.
+
+```rescript
+let tenants = Turso.Databases.connect(
+  "data/tenants",
+  ~prepare=db => db->Query.migrate(Tenant.schema),
+)?
+
+tenants->Turso.Databases.create("acme")?
+let projects = tenants->Turso.Databases.use("acme", db =>
+  db->Query.all(Tenant.projects)
+)?
+```
+
+- **`use`** gives the function the database, which stays open while it runs. A name with no database is an error, never a new file; `has` tells beforehand.
+- **`~prepare`** runs on each database at its first use after the program starts. After a deploy that changes the schema, `prepareAll` does the rest in the background, and returns those it failed on.
+- **`~maxOpen`** (1000) databases are open at once, and one still for `~idleMs` (5 minutes) is closed. An open one takes about 0.3 MB; opening one again takes a few milliseconds.
+- **Not replicated yet.** `Turso.connect(~replication)` is for one database; a folder of them on one machine only. The plan is in `docs/many-databases.md`.
+- **No transaction covers two databases.** Create a tenant's database before its row in a database of all tenants, and remove the row first.
+
 ## Replication
 
 One program writes, and others follow it. Each has its own file, so a replica answers a read with no network in between.
