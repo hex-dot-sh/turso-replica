@@ -23,6 +23,98 @@ let open10 = (
     db->Query.migrate(Tenant.schema)
   })
 
+// The first port from 7491 at which the writer of the folder listens.
+let writerAt = (
+  dir: string,
+): result<(Turso.Databases.t, string), Sql.sqlError> => {
+  for port in 7491 to 7590 {
+    let listen = `127.0.0.1:${port}`
+    let role = Turso.Writer({listen, token: "secret"})
+    let opened =
+      Turso.Databases.connect(
+        dir,
+        ~replication=role,
+        ~prepare=db => db->Query.migrate(Tenant.schema),
+      )
+    switch opened {
+    | Ok(all) => return Ok((all, listen))
+    | Error(e) if Sql.message(e)->String.includes("in use") => ()
+    | Error(e) => return Error(e)
+    }
+  }
+  Error(Sql.Connection("no port free from 7491 to 7590"))
+}
+
+// The folder on another machine, which reads what the writer writes.
+let followed = (dir: string): result<unit, Sql.sqlError> => {
+  let (writer, address) = writerAt(dir)?
+  let replica =
+    Turso.Databases.connect(
+      `${dir}-replica`,
+      ~replication=Turso.Replica({writer: address, token: "secret"}),
+      ~prepare=db => db->Query.migrate(Tenant.schema),
+    )?
+  writer->Turso.Databases.create("late")?
+  let same = Shared.make(0)
+  Task.scope(s => {
+    for task in 0 to 7 {
+      s->Task.spawn(() => {
+        for n in 0 to 9 {
+          let name = `t${(task * 3 + n) % 12 + 2}`
+          // Written there and read here, by the position in between.
+          let at = writer->Turso.Databases.use(name, db => {
+            add(db, `${name} ${task} ${n}`)?
+            Ok(Turso.position(db))
+          })
+          let read = at->Result.flatMap(at =>
+            replica->Turso.Databases.use(name, db => {
+              db->Turso.waitFor(at)?
+              titles(db)
+            }))
+          switch read {
+          | Ok(all) if all->String.includes(`${name} ${task} ${n}`) => {
+            let _ = same->Shared.update(k => k + 1)
+          }
+          | other => Console.log(why(other))
+          }
+        }
+      })
+    }
+  })
+  Console.log(`read on the replica: ${same->Shared.get} of 80`)
+  let late = replica->Turso.Databases.use("late", titles)?
+  let ready = replica->Turso.Databases.use(
+    "late",
+    db => Ok(Turso.replication(db)->Option.map(r => r.ready) == Some(true)),
+  )?
+  Console.log(`late: ${late}, ready: ${ready}`)
+  let now = Turso.Databases.status(replica)
+  Console.log(
+    `here: ${now.databases}, connected: ${now.connected}, replicas: ${Turso.Databases.status(writer).replicas}`,
+  )
+  Console.log(
+    `has t40: ${replica->Turso.Databases.has("t40")}, nobody: ${replica->Turso.Databases.has("nobody")}`,
+  )
+  Console.log(
+    why(replica->Turso.Databases.use("late", db => add(db, "no")))
+    ->String.includes("writes go to its writer"),
+  )
+  Console.log(
+    why(replica->Turso.Databases.create("mine"))
+    ->String.includes("made on their writer"),
+  )
+  writer->Turso.Databases.remove("late")?
+  let mut waited = 0
+  while replica->Turso.Databases.has("late") && waited < 200 {
+    Task.sleep(~ms=20)
+    waited = waited + 1
+  }
+  Console.log(`late is there: ${replica->Turso.Databases.has("late")}`)
+  Turso.Databases.close(replica)
+  Turso.Databases.close(writer)
+  Ok()
+}
+
 pub let main = (args: array<string>): result<unit, Sql.sqlError> => {
   let dir = args->Array.unsafeGet(0)
   let ran = Shared.make(0)
@@ -121,11 +213,12 @@ pub let main = (args: array<string>): result<unit, Sql.sqlError> => {
   Console.log(`t2 went on: ${before != after}`)
   Console.log(`replicas: ${Turso.Databases.status(served).replicas}`)
   Turso.Databases.close(served)
+  // A folder with databases of its own is no replica.
   let replica = Turso.Replica({writer: "127.0.0.1:1", token: "secret"})
   Console.log(
     why(
       Turso.Databases.connect(dir, ~replication=replica)->Result.map(_ => ()),
-    ),
+    )->String.includes("has databases of its own"),
   )
-  Ok()
+  followed(dir)
 }

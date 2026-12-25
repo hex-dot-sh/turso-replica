@@ -475,3 +475,49 @@ fn files_of_any_name_are_replicated() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Memory of a replica that applies one commit after another: it does so
+/// for months. A minute or less:
+/// `cargo test --release -- --ignored --nocapture memory_stays_while`.
+#[test]
+#[ignore = "measures"]
+fn memory_stays_while_a_replica_applies() {
+    let dir = folder("months");
+    let w = writer(&dir.join("app.db"));
+    ok(&w, "create table t (id integer primary key, x)");
+    ok(&w, "insert into t values (1, 0)");
+    let r = replica(&dir.join("replica.db"), &w);
+    let memory = || -> i64 {
+        let pid = std::process::id().to_string();
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    };
+    let number = std::env::var("COMMITS").map_or(20_000, |n| n.parse().unwrap());
+    let mut at = Vec::new();
+    for round in 0..6 {
+        let start = Instant::now();
+        for n in 0..number {
+            ok(&w, &format!("update t set x = {n} where id = 1"));
+            // Applied by itself, not with the next.
+            let log = &w.shared.writer.as_ref().unwrap().log;
+            let follow = r.shared.follow.as_ref().unwrap();
+            let (generation, offset) = log.position();
+            let end = (generation, crate::turso::replication::settled(offset));
+            let since = Instant::now();
+            while follow.position().map(|(_, g, o)| (g, o)) < Some(end) {
+                assert!(since.elapsed() < Duration::from_secs(20), "behind {end:?}");
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        }
+        at.push(memory());
+        println!("round {round}: {} kB, {:?}", at[round], start.elapsed());
+    }
+    // Turso fills its caches first, the writer's among them.
+    assert!(at[5] - at[2] < 2_000, "{at:?} kB");
+    close(r);
+    close(w);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,7 +1,7 @@
 # Rancangan: ribuan database dalam satu writer
 
 Status: disetujui 2026-12-25, dengan usulan (a) untuk keempat keputusan di
-bawah. Tahap 0, 1 dan 2 selesai; yang berikutnya tahap 3.
+bawah. Tahap 0 sampai 3 selesai; tahap 4 hanya kalau diperlukan.
 
 ## Tujuan
 
@@ -182,6 +182,7 @@ diikuti punya nomor aliran, supaya namanya tidak dikirim berulang.
 | `Unfollow {stream}` | berhenti mengikuti |
 | `Took {stream, bytes}` | sekian byte sudah diterapkan |
 | `Where {name}` | di mana writer sekarang? Nomor alirannya nomor tanya |
+| `Have {names}` | database yang ada di disk replica, saat menyambung |
 
 | Dari writer | |
 |---|---|
@@ -190,6 +191,7 @@ diikuti punya nomor aliran, supaya namanya tidak dikirim berulang.
 | `Unknown {stream}` | tidak ada database bernama itu |
 | `Removed {stream}` | database yang dipunyai replica itu dihapus |
 | `Lost {stream, why}` | aliran berakhir karena kesalahan di writer |
+| `Buried {name, id}` | database yang dihapus, menurut id log-nya: jawaban `Have`, lalu setiap ada penghapusan |
 | `Beat` | setiap detik, sekali per koneksi, bukan per database |
 
 **Adil antar tenant.** Setiap commit menandai databasenya di antrean koneksi.
@@ -242,6 +244,15 @@ untuk memilih nama yang diberikan ke `use`.
   belum ada filenya, writer mengirim salinan, dan `use` selesai begitu
   replica sejauh writer. Sesudah diam selama `~idleMs`, replica mengirim
   `Unfollow` dan menutup databasenya, tetapi filenya tetap ada.
+- **Folder sendiri.** Folder yang sudah berisi database lain ditolak, karena
+  salinan dari writer akan menimpanya. Tandanya baris `replica` di `group`.
+- **`has`** bertanya ke writer kalau databasenya tidak ada di replica, karena
+  tenant yang belum pernah dibuka di sana tetap ada.
+- **Satu koneksi penerap per database**, dipakai ulang antar pesan. Membuatnya
+  untuk setiap pesan membocorkan ±0,9 KB per commit, juga di `Turso.connect`
+  sampai v0.0.1; lihat "Kebocoran memori". Sisanya ±0,5 KB setiap kali database
+  dibuka lagi lalu menerima perubahan, karena sesi `turso_sync_engine` memulai
+  transaksi pertamanya sendiri.
 - **`use` berikutnya** melanjutkan dari posisi terakhir. Kalau writer sedang
   tidak ada, replica menjawab dari file yang ada dengan `ready` salah.
 - **Akibatnya, replica bukan cadangan lengkap.** Tenant yang tidak pernah
@@ -256,8 +267,11 @@ acak dan milik satu database saja, jadi id folder tidak perlu diperiksa lagi.
 `Unknown` tidak menghapus apa pun. Tanpa aturan ini, writer yang
 menyala dengan volume kosong akan membuat semua replica menghapus datanya.
 
-Saat menyambung, replica mengirim nama database yang ada di disknya, sehingga
-tenant yang dihapus ketika replica mati juga ikut terhapus. Database yang
+Saat menyambung, replica mengirim nama database yang ada di disknya (`Have`),
+sehingga tenant yang dihapus ketika replica mati juga ikut terhapus. Sesudah itu
+writer mengabarkan setiap penghapusan (`Buried`), juga untuk database yang
+sedang tidak diikuti. Di replica, database yang masih dipakai dihapus begitu
+dilepas, dan `use` yang baru ditolak sejak kabar itu datang. Database yang
 dihapus lalu dibuat lagi dengan nama sama punya id baru, jadi replica
 mengambil salinan baru.
 
@@ -277,7 +291,8 @@ Setiap tahap bisa digabung sendiri dan punya test.
    (`native/src/turso/hub.rs`). `Turso.connect` memakai protokol yang sama
    dengan satu aliran. Selama replica folder belum ada, yang menguji writer
    folder adalah replica buatan test.
-3. **Replica:** ikuti yang dipakai, pekerja, `ready`, penghapusan.
+3. **Replica.** Selesai: ikuti yang dipakai, pekerja, `ready`, penghapusan
+   (`native/src/turso/feed.rs`).
 4. **Mode "ikuti semua"** untuk cadangan, kalau diperlukan.
 
 Diterima kalau, di Linux dengan 1 writer dan 2 replica:

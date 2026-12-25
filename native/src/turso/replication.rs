@@ -890,6 +890,12 @@ pub(crate) enum Message {
     /// Replica: so many bytes of the stream's pieces and frames are dealt
     /// with, and as many more may come.
     Took(u64),
+    /// Replica of a folder: it has databases of these names. It is told of
+    /// those that were removed, now and from now on.
+    Have(Vec<String>),
+    /// Writer: databases that were removed, by the ids of their logs. One
+    /// of a name made again has another.
+    Buried(Vec<(String, [u8; 16])>),
     /// Replica: where is the database `name` on the writer?
     Where {
         name: String,
@@ -957,6 +963,17 @@ impl Message {
             Message::Took(bytes) => {
                 out.extend_from_slice(&bytes.to_le_bytes());
                 b't'
+            }
+            Message::Have(names) => {
+                out.extend_from_slice(names.join("\n").as_bytes());
+                b'h'
+            }
+            Message::Buried(all) => {
+                let all: Vec<_> = (all.iter())
+                    .map(|(name, id)| format!("{} {name}", hex(id)))
+                    .collect();
+                out.extend_from_slice(all.join("\n").as_bytes());
+                b'g'
             }
             Message::Where { name } => {
                 out.extend_from_slice(name.as_bytes());
@@ -1040,6 +1057,15 @@ impl Message {
             },
             b'u' if body.is_empty() => Message::Unfollow,
             b't' if body.len() == 8 => Message::Took(n(0)?),
+            b'h' => Message::Have(text(0)?.lines().map(str::to_string).collect()),
+            b'g' => {
+                let one = |line: &str| {
+                    let (id, name) = line.split_once(' ')?;
+                    Some((name.to_string(), unhex(id)?))
+                };
+                let all: Option<Vec<_>> = text(0)?.lines().map(one).collect();
+                Message::Buried(all.ok_or_else(bad)?)
+            }
             b'q' => Message::Where { name: text(0)? },
             b'n' if body.is_empty() => Message::Answer(None),
             b'n' if body.len() == 32 => Message::Answer(Some((id(0)?, n(16)?, n(24)?))),
@@ -1219,6 +1245,9 @@ mod wire {
             },
             Message::Unfollow,
             Message::Took(1 << 40),
+            Message::Have(vec![]),
+            Message::Have(vec!["acme".into(), "bo".into()]),
+            Message::Buried(vec![("acme".into(), [6; 16]), ("bo".into(), [7; 16])]),
             Message::Where { name: "bo".into() },
             Message::Answer(None),
             Message::Answer(Some(([4; 16], 5, 6))),

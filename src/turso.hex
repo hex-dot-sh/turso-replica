@@ -400,10 +400,17 @@ pub module Databases = {
   pub opaque type t = {
     native: Native.databases,
     prepare: option<Sqlite.t => result<unit, Sql.sqlError>>,
+    replica: bool,
   }
 
-  /** What `status` gives: how many databases there are, how many of them are open, how many are in use, and how many replicas are connected. */
-  pub type status = {databases: int, opened: int, used: int, replicas: int}
+  /** What `status` gives: how many databases there are, how many of them are open, how many are in use, how many replicas are connected, and on a replica, whether its writer answers (`true` when it is no replica). */
+  pub type status = {
+    databases: int,
+    opened: int,
+    used: int,
+    replicas: int,
+    connected: bool,
+  }
 
   // As long as a call waits for a database that others have.
   let patience = 30000
@@ -441,13 +448,18 @@ pub module Databases = {
     let flag = if create { 1i64 } else { 0i64 }
     let Some(lent) =
       until(() => Native.databasesLend(all.native, name, flag))? else {
+      let also = if all.replica {
+        ", or its copy is still coming from the writer"
+      } else {
+        ""
+      }
       return Error(
         Sql.Connection(
-          `"${name}" could not be opened within 30 s: as many databases as ~maxOpen are in use, or its ~prepare has not ended`,
+          `"${name}" could not be opened within 30 s: as many databases as ~maxOpen are in use, or its ~prepare has not ended${also}`,
         ),
       )
     }
-    let db = database(lent, false)
+    let db = database(lent, all.replica)
     if Native.databasesPrepares(lent) == 1i64 {
       switch all.prepare {
       | Some(prepare) => prepare(db)?
@@ -467,7 +479,9 @@ pub module Databases = {
 
   The databases are in MVCC mode, as `Turso.connect`'s. They keep temporary tables and large sorts in memory. One program at a time opens a folder.
 
-  With `~replication=Turso.Writer({listen, token})` the folder is served to replicas: all of its databases over the one address, and one connection for each replica. A database is followed also while it is closed. Each keeps as many bytes of its past log as it is large, up to `keep`. Whoever has the token can read every database of the folder. `Turso.Replica` cannot follow a folder yet, and is an `Error`.
+  With `~replication=Turso.Writer({listen, token})` the folder is served to replicas: all of its databases over the one address, and one connection for each replica. A database is followed also while it is closed. Each keeps as many bytes of its past log as it is large, up to `keep`. Whoever has the token can read every database of the folder.
+
+  With `~replication=Turso.Replica({writer, token})` the folder is a replica of that one, for reading: `create`, `remove` and writes are `Error`s. It has the databases that are used here, not all of them: the first `use` of one waits for its copy, and from then on it follows the writer, until it is still for `~idleMs`. Its file stays, and the next `use` goes on from there. `use` gives a database that is as far as the writer; when the writer does not answer, it gives what is here, and `Turso.replication(db)` says it is not `ready`. What the writer removes is deleted here too. `connect` waits up to 30 s for the writer, and is an `Error` without it only when there is no database here yet. A replica needs a folder of its own.
 
   ## Examples
 
@@ -513,15 +527,29 @@ pub module Databases = {
         key,
       )
     }
-    | Some(Replica(_)) =>
-      return Error(
-        Sql.Connection(
-          "a folder of databases cannot be a replica yet; `Turso.connect` can, of a writer of one database",
-        ),
+    | Some(Replica(r)) => {
+      let (tls, ca, name) = switch r.tls {
+      | Some(t) => (1i64, t.ca->Option.getOr(""), t.servername->Option.getOr(""))
+      | None => (0i64, "", "")
+      }
+      Native.databasesOpenReplica(
+        folder,
+        most,
+        idle,
+        r.writer,
+        r.token,
+        tls,
+        ca,
+        name,
       )
     }
+    }
+    let replica = switch replication {
+    | Some(Replica(_)) => true
+    | _ => false
+    }
     switch opened {
-    | Ok(native) => Ok({native, prepare})
+    | Ok(native) => Ok({native, prepare, replica})
     | Error(f) => Error(failed(f))
     }
   }
@@ -540,7 +568,7 @@ pub module Databases = {
     f(db)
   }
 
-  /** `has(all, name)` is whether there is a database `name`. */
+  /** `has(all, name)` is whether there is a database `name`. A replica that does not have it asks its writer, for up to a second; `false` when that does not answer. */
   pub let has = (all: t, name: string): bool =>
     Native.databasesHas(all.native, name) == 1i64
 
@@ -584,7 +612,7 @@ pub module Databases = {
   pub let remove = (all: t, name: string): result<unit, Sql.sqlError> =>
     removed(all, name)
 
-  /** `names(all, ~after="", ~limit=100)` is the names of the databases in order, the first `limit` after `after`. */
+  /** `names(all, ~after="", ~limit=100)` is the names of the databases in order, the first `limit` after `after`. On a replica, of those that are here. */
   pub let names = (all: t, ~after: string="", ~limit: int=100): array<string> =>
     Native.databasesNames(all.native, after, I64.fromInt(limit))
 
@@ -623,7 +651,7 @@ pub module Databases = {
     failures->Shared.get
   }
 
-  /** `status(all)` counts the databases. */
+  /** `status(all)` counts the databases, those here on a replica. A replica asks its writer whether it is there, for up to a second: a health check answers with `connected`. */
   pub let status = (all: t): status => {
     let c = Native.databasesCount(all.native)
     {
@@ -631,6 +659,7 @@ pub module Databases = {
       opened: I64.toInt(c.opened),
       used: I64.toInt(c.used),
       replicas: I64.toInt(c.replicas),
+      connected: c.connected == 1i64,
     }
   }
 

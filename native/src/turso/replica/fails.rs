@@ -18,7 +18,7 @@ use crate::turso::{
 use crate::values::{Answer, Failure, Value};
 
 /// A port no one listens at, now.
-fn free_port() -> u16 {
+pub(in crate::turso) fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -51,7 +51,7 @@ fn got(db: &Database, sql: &str) -> Answer {
     run(db, sql, vec![]).unwrap_or_else(|f| panic!("{sql}: {}", f.message))
 }
 
-fn position(db: &Database) -> String {
+pub(in crate::turso) fn position(db: &Database) -> String {
     let answer = got(db, "PRAGMA hex_position");
     let row = &answer.rows[0];
     match row.as_slice() {
@@ -60,7 +60,7 @@ fn position(db: &Database) -> String {
     }
 }
 
-fn wait_for(db: &Database, at: &str, ms: i64) -> Result<Answer, Failure> {
+pub(in crate::turso) fn wait_for(db: &Database, at: &str, ms: i64) -> Result<Answer, Failure> {
     run(
         db,
         "PRAGMA hex_wait_for",
@@ -70,13 +70,13 @@ fn wait_for(db: &Database, at: &str, ms: i64) -> Result<Answer, Failure> {
 
 /// One column of the status row, by name, as `show` writes it: text in
 /// quotes, `null`, or a number.
-fn status(db: &Database, column: &str) -> String {
+pub(in crate::turso) fn status(db: &Database, column: &str) -> String {
     let answer = got(db, "PRAGMA hex_replication");
     let at = answer.columns.iter().position(|c| c == column).unwrap();
     show(&answer.rows[0][at])
 }
 
-fn waits_until(what: &str, mut f: impl FnMut() -> bool) {
+pub(in crate::turso) fn waits_until(what: &str, mut f: impl FnMut() -> bool) {
     let start = Instant::now();
     while !f() {
         assert!(start.elapsed() < Duration::from_secs(20), "{what}");
@@ -548,14 +548,14 @@ fn a_writer_that_stops_sends_what_is_left() {
 /// A relay between replicas and a writer whose connections can be frozen:
 /// nothing more goes either way on them, and none of them ends, as with a
 /// machine suspended and woken. New connections go through.
-struct Relay {
-    at: String,
+pub(in crate::turso) struct Relay {
+    pub(in crate::turso) at: String,
     accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     frozen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Relay {
-    fn to(writer: String) -> Relay {
+    pub(in crate::turso) fn to(writer: String) -> Relay {
         use std::io::{Read, Write};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
@@ -607,13 +607,13 @@ impl Relay {
     }
 
     /// Freezes the connections made so far.
-    fn freeze(&self) {
+    pub(in crate::turso) fn freeze(&self) {
         use std::sync::atomic::Ordering;
         self.frozen
             .store(self.accepted.load(Ordering::SeqCst), Ordering::SeqCst);
     }
 
-    fn accepted(&self) -> usize {
+    pub(in crate::turso) fn accepted(&self) -> usize {
         self.accepted.load(std::sync::atomic::Ordering::SeqCst)
     }
 }

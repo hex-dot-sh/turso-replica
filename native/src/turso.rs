@@ -46,6 +46,7 @@ use turso_core::{
 use crate::values::{counted, inserts, path_of, Answer, Failure, Value};
 
 mod databases;
+mod feed;
 mod hub;
 mod link;
 mod replica;
@@ -311,6 +312,10 @@ impl hub::Source for Alone {
         let database = (self.database.upgrade())
             .ok_or_else(|| std::io::Error::other("the database is closed"))?;
         held(&database)
+    }
+
+    fn buried(&self, _names: &[String]) -> Vec<(String, [u8; 16])> {
+        Vec::new()
     }
 }
 
@@ -873,10 +878,27 @@ pub fn turso_open_replica(
     ca: String,
     servername: String,
 ) -> Result<Database, Failure> {
+    let tls = trust_of(&writer, tls, &ca, &servername)?;
+    let reach = replica::Reach { writer, token, tls };
+    open(
+        &url,
+        true,
+        Some(Role::Replica(Box::new(Follow::new(reach)))),
+    )
+}
+
+/// How a replica checks the certificate of `writer`; not at all unless
+/// `tls` is 1.
+fn trust_of(
+    writer: &str,
+    tls: i64,
+    ca: &str,
+    servername: &str,
+) -> Result<Option<replica::Trust>, Failure> {
     let trust = if tls == 1 {
-        let config = crate::tls::client_config(&ca).map_err(refused)?;
-        let host = match servername.as_str() {
-            "" => host_of(&writer),
+        let config = crate::tls::client_config(ca).map_err(refused)?;
+        let host = match servername {
+            "" => host_of(writer),
             name => name.to_string(),
         };
         let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|_| {
@@ -891,11 +913,7 @@ pub fn turso_open_replica(
     } else {
         None
     };
-    open(
-        &url,
-        true,
-        Some(Role::Replica(Box::new(Follow::new(writer, token, trust)))),
-    )
+    Ok(trust)
 }
 
 /// The host of `host:port`, without the brackets of an IPv6 address.
@@ -1530,7 +1548,7 @@ fn status(shared: &Shared) -> Answer {
     if let Some(follow) = &shared.follow {
         let ready = follow.check();
         let state = follow.state();
-        let heard = state.heard.map(|t| t.elapsed().as_millis() as i64);
+        let heard = (follow.last_heard(&state)).map(|t| t.elapsed().as_millis() as i64);
         let r = row(
             "replica",
             follow.writer.clone(),

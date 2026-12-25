@@ -75,6 +75,9 @@ pub(crate) trait Source: Send + Sync {
     /// Opens a transaction that holds off the checkpoints of `name` until
     /// it is dropped; `None` when that cannot be now.
     fn hold(&self, name: &str) -> io::Result<Option<Box<dyn Send>>>;
+    /// Those databases removed that had one of `names`, by the ids of their
+    /// logs.
+    fn buried(&self, names: &[String]) -> Vec<(String, [u8; 16])>;
 }
 
 /// A writer's port, and the replicas connected to it.
@@ -104,6 +107,8 @@ struct State {
     /// The streams that may have something to send, each once.
     queue: VecDeque<u32>,
     orders: VecDeque<Order>,
+    /// The replica has a folder of its own, and is told of what is removed.
+    folder: bool,
     /// The writer stops: what is left is sent, and then nothing more.
     finishing: bool,
     /// All that was left is sent.
@@ -128,6 +133,8 @@ enum Order {
     Follow(u32, String, Option<Place>),
     Unfollow(u32),
     Where(u32, String),
+    Have(Vec<String>),
+    Bury(String, [u8; 16]),
 }
 
 /// A replica's address, and how far it has been sent a log.
@@ -225,6 +232,18 @@ impl Hub {
             }
         }
         sent
+    }
+
+    /// The database `name`, whose log had the id `id`, was removed: told to
+    /// the replicas that may have it, also when they do not follow it now.
+    pub(crate) fn bury(&self, name: &str, id: [u8; 16]) {
+        for link in lock(&self.links).values() {
+            let mut state = link.state();
+            if state.folder {
+                state.orders.push_back(Order::Bury(name.into(), id));
+                link.woken.notify_all();
+            }
+        }
     }
 
     /// Takes no more replicas, and gives those there are what is left of the
@@ -390,6 +409,10 @@ impl Link {
                     state.orders.push_back(Order::Unfollow(stream));
                 }
                 Message::Where { name } => state.orders.push_back(Order::Where(stream, name)),
+                Message::Have(names) => {
+                    state.folder = true;
+                    state.orders.push_back(Order::Have(names));
+                }
                 Message::Took(bytes) => {
                     let window = state.window();
                     let Some(seen) = state.streams.get_mut(&stream) else {
@@ -613,6 +636,13 @@ impl<'a> Sender<'a> {
                 self.link.state().queue(stream);
             }
             Order::Unfollow(stream) => self.forget(stream),
+            Order::Have(names) => {
+                let buried = self.hub.source.buried(&names);
+                if !buried.is_empty() {
+                    self.say(0, &Message::Buried(buried))?;
+                }
+            }
+            Order::Bury(name, id) => self.say(0, &Message::Buried(vec![(name, id)]))?,
             Order::Where(ask, name) => {
                 let at = match self.hub.source.find(&name, None) {
                     Ok(Found::Here(log)) => {

@@ -15,4 +15,11 @@ no such column
 failures: 40
 t2 went on: true
 replicas: 0
-a folder of databases cannot be a replica yet; `Turso.connect` can, of a writer of one database
+true
+read on the replica: 80 of 80
+late: template, ready: true
+here: 13, connected: true, replicas: 1
+has t40: true, nobody: false
+true
+true
+late is there: false

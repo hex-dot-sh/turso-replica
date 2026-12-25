@@ -9,7 +9,9 @@ use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
-use rustls::{Connection, ServerConfig, ServerConnection};
+use rustls::{ClientConnection, Connection, ServerConfig, ServerConnection};
+
+use super::replica::Trust;
 
 pub(super) struct Wire {
     tcp: TcpStream,
@@ -47,6 +49,25 @@ impl Wire {
                 got: Mutex::default(),
                 out: Mutex::default(),
             }),
+        };
+        Ok(Wire { tcp, tls })
+    }
+
+    /// The replica's side of a connection it made.
+    pub(super) fn made(tcp: TcpStream, trust: Option<&Trust>) -> io::Result<Wire> {
+        let tls = match trust {
+            None => None,
+            Some(trust) => {
+                let state = ClientConnection::new(trust.config.clone(), trust.name.clone());
+                let tls = Tls {
+                    state: Mutex::new(state.map_err(bad)?.into()),
+                    got: Mutex::default(),
+                    out: Mutex::default(),
+                };
+                // The writer says nothing before it has this.
+                tls.flush(&tcp)?;
+                Some(tls)
+            }
         };
         Ok(Wire { tcp, tls })
     }

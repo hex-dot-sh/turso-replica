@@ -54,7 +54,7 @@ let projects = tenants->Turso.Databases.use("acme", db =>
 - **`use`** gives the function the database, which stays open while it runs. A name with no database is an error, never a new file; `has` tells beforehand.
 - **`~prepare`** runs on each database at its first use after the program starts. After a deploy that changes the schema, `prepareAll` does the rest in the background, and returns those it failed on.
 - **`~maxOpen`** (1000) databases are open at once, and one still for `~idleMs` (5 minutes) is closed. An open one takes about 0.3 MB; opening one again takes a few milliseconds.
-- **Replication is half there.** With `~replication=Turso.Writer({listen, token})` a folder serves all of its databases over one port, but no replica can follow a folder yet. The plan is in `docs/many-databases.md`.
+- **Replication** is the folder's: see "A replica of a folder" below.
 - **No transaction covers two databases.** Create a tenant's database before its row in a database of all tenants, and remove the row first.
 
 ## Replication
@@ -81,6 +81,25 @@ let db = Turso.connect("file:app.db", ~replication=role)?
 - **Migrations** run on the writer. `Query.migrate` on a replica waits for them.
 - **Another writer** is made by hand: stop the writer, start a replica as `Turso.Writer`, and start the others with its address. Nothing stops two writers from running at once.
 - The writer and its replicas must be built with the same version of this package.
+
+### A replica of a folder
+
+`Turso.Databases.connect` takes the same `~replication`. All databases of the folder go over one port and one connection for each replica.
+
+```rescript
+let tenants = Turso.Databases.connect(
+  "data/tenants",
+  ~replication=Turso.Replica({writer: "10.0.0.1:7400", token}),
+  ~prepare=db => db->Query.migrate(Tenant.schema),
+)?
+```
+
+- **It has the databases it uses**, not all of them, so it is no backup. The first `use` of one waits for its copy. It then follows the writer until it has been still for `~idleMs`. Its file stays, and the next `use` goes on from there.
+- **`use` gives a database as far as the writer's.** When the writer does not answer it gives what is here, and `Turso.replication(db)` says it is not `ready`. A health check of the program answers with `Turso.Databases.status(tenants).connected`.
+- **`create`, `remove` and writes** are the writer's to do, and an error on a replica. What the writer removes is deleted on the replicas as well, also on one that was away at the time. A writer that starts with an empty disk deletes nothing.
+- **`has`** asks the writer about a name the replica does not have. `names` lists those that are here.
+- **It needs a folder of its own.** One with other databases in it is refused, since the replica would replace them.
+- **Deploy** a change of the schema to the writer first, run `prepareAll` there, and then deploy the replicas.
 
 ## Development
 
