@@ -1,0 +1,25 @@
+800 rows, 0 strays, 0 errors
+40 databases, at most 10 open: true, in use: 0
+prepared once each: true
+t39, t4, t40
+there is no database "nobody"; `Turso.Databases.create` makes one
+there is a database "t1" already
+"../t1" is not a name for a database: use 1 to 64 of a-z, 0-9, `-` and `_`, beginning with a letter or a digit
+panicked: true, in use: 0
+t1 is there: false
+template
+prepareAll: 40, failures: 0
+no such column
+new is there: false, t2: true
+no such column
+failures: 40
+t2 went on: true
+replicas: 0
+true
+read on the replica: 80 of 80
+late: template, ready: true
+here: 13, connected: true, replicas: 1
+has t40: true, nobody: false
+true
+true
+late is there: false

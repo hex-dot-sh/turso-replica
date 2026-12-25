@@ -27,7 +27,7 @@ build() { (cd "$here/$1" && "$hex" build "${@:2}") >"$work/$1.build" 2>&1; }
 # mode FILE: byte 18 of the header, 255 in MVCC mode and 2 in WAL mode.
 mode() { od -An -tu1 -j18 -N1 "$1" | tr -d ' '; }
 
-programs=(driver tasks writer query replicated clients)
+programs=(driver tasks writer query replicated clients databases)
 # The first build compiles the crate; the others then only link it.
 build driver "$@" || { cat "$work/driver.build"; exit 1; }
 for name in "${programs[@]:1}"; do build "$name" "$@" & done
@@ -57,6 +57,9 @@ same "Query gives what it gives on SQLite" "$here/query/expected.txt" "$work/out
 mkdir "$work/data"
 "$here/replicated/replicated" "$work/data" >"$work/out" 2>&1
 same "a replica follows its writer" "$here/replicated/expected.txt" "$work/out"
+
+"$here/databases/databases" "$work/tenants" >"$work/out" 2>&1
+same "many databases in a folder" "$here/databases/expected.txt" "$work/out"
 
 # Six tasks that migrate one new database at once run each migration once.
 printf 'migrated, migrated, migrated, migrated, migrated, migrated\nproject template\nran clients/tenant 0001_init\n' >"$work/want"

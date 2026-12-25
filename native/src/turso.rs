@@ -45,11 +45,17 @@ use turso_core::{
 
 use crate::values::{counted, inserts, path_of, Answer, Failure, Value};
 
+mod databases;
+mod feed;
+mod hub;
+mod link;
 mod replica;
 mod replication;
 
+use databases::Pin;
+use hub::{Found, Hub};
 use replica::Follow;
-use replication::{Log, Serving, WriterIo};
+use replication::{Log, WriterIo};
 
 /// Arguments as a statement binds them: by position, or, when a named one
 /// is used, each by its placeholder (`?1`, `:name`).
@@ -274,13 +280,52 @@ struct Shared {
     writer: Option<Writer>,
     /// A replica of a replication: what it follows, and how far.
     follow: Option<Arc<Follow>>,
+    /// One of the many databases of a folder ([`databases`]).
+    many: bool,
 }
 
 struct Writer {
     log: Arc<Log>,
-    at: std::net::SocketAddr,
-    /// What it serves, once it does: the replicas connected.
-    serving: Option<Arc<Serving>>,
+    /// What replicas connect to, once it serves, and the name of the
+    /// database there.
+    hub: Option<Arc<Hub>>,
+    name: String,
+}
+
+/// The only database of a writer, as its [`Hub`] sees it.
+struct Alone {
+    log: Arc<Log>,
+    /// Weak: the threads that serve replicas do not keep the file open once
+    /// the program closes the database.
+    database: std::sync::Weak<turso_core::Database>,
+}
+
+impl hub::Source for Alone {
+    fn find(&self, name: &str, _has: Option<[u8; 16]>) -> std::io::Result<Found> {
+        Ok(match name {
+            "" => Found::Here(self.log.clone()),
+            _ => Found::Unknown,
+        })
+    }
+
+    fn hold(&self, _name: &str) -> std::io::Result<Option<Box<dyn Send>>> {
+        let database = (self.database.upgrade())
+            .ok_or_else(|| std::io::Error::other("the database is closed"))?;
+        held(&database)
+    }
+
+    fn buried(&self, _names: &[String]) -> Vec<(String, [u8; 16])> {
+        Vec::new()
+    }
+}
+
+/// [`hold`] for a copy, or `None` when a checkpoint runs.
+fn held(database: &Arc<turso_core::Database>) -> std::io::Result<Option<Box<dyn Send>>> {
+    match hold(database) {
+        Ok(held) => Ok(Some(Box::new(held))),
+        Err(LimboError::Busy) => Ok(None),
+        Err(e) => Err(std::io::Error::other(e)),
+    }
 }
 
 fn take_writer(shared: &Shared) -> Result<(), Failure> {
@@ -324,6 +369,8 @@ fn free_writer(shared: &Shared) {
 #[opaque]
 pub struct Database {
     shared: Arc<Shared>,
+    /// Of a database of a folder: keeps it open while the program has it.
+    pin: Option<Arc<Pin>>,
 }
 
 /// One connection inside a transaction, from `begin`. Dropped without
@@ -335,6 +382,8 @@ pub struct Transaction {
     /// Whether foreign keys are off on the connection while it runs, for
     /// a migration (`beginMigration`).
     migration: bool,
+    /// As [`Database::pin`]; dropped after the connection is given back.
+    _pin: Option<Arc<Pin>>,
 }
 
 struct Held {
@@ -377,6 +426,16 @@ fn open_connection(shared: &Shared) -> Result<Connection, Failure> {
     if shared.writer.is_some() {
         // Each frame names its tables, for the replicas.
         connection.inner.set_portable_logical_changes_enabled(true);
+    }
+    if shared.many {
+        // The first write of a connection makes a temporary database. In a
+        // file, turso 0.8.4 notes it in a list of the process's and never
+        // takes it out (some 500 bytes), and these databases open and
+        // close all day. In memory it is not noted. The price: a sort too
+        // large for memory does not go to a file.
+        connection
+            .execute_batch("PRAGMA temp_store = memory")
+            .map_err(failure)?;
     }
     // As `Sqlite`'s: references and `on delete` hold.
     connection.execute_batch(KEYS_ON).map_err(failure)?;
@@ -819,10 +878,27 @@ pub fn turso_open_replica(
     ca: String,
     servername: String,
 ) -> Result<Database, Failure> {
+    let tls = trust_of(&writer, tls, &ca, &servername)?;
+    let reach = replica::Reach { writer, token, tls };
+    open(
+        &url,
+        true,
+        Some(Role::Replica(Box::new(Follow::new(reach)))),
+    )
+}
+
+/// How a replica checks the certificate of `writer`; not at all unless
+/// `tls` is 1.
+fn trust_of(
+    writer: &str,
+    tls: i64,
+    ca: &str,
+    servername: &str,
+) -> Result<Option<replica::Trust>, Failure> {
     let trust = if tls == 1 {
-        let config = crate::tls::client_config(&ca).map_err(refused)?;
-        let host = match servername.as_str() {
-            "" => host_of(&writer),
+        let config = crate::tls::client_config(ca).map_err(refused)?;
+        let host = match servername {
+            "" => host_of(writer),
             name => name.to_string(),
         };
         let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|_| {
@@ -837,11 +913,7 @@ pub fn turso_open_replica(
     } else {
         None
     };
-    open(
-        &url,
-        true,
-        Some(Role::Replica(Box::new(Follow::new(writer, token, trust)))),
-    )
+    Ok(trust)
 }
 
 /// The host of `host:port`, without the brackets of an IPv6 address.
@@ -864,6 +936,31 @@ struct Wanted {
     token: String,
     keep: i64,
     tls: Option<Arc<rustls::ServerConfig>>,
+}
+
+impl Wanted {
+    fn check(&self) -> Result<(), Failure> {
+        if self.token.is_empty() {
+            return Err(refused(
+                "the token of a replication is empty: give both sides the same secret".into(),
+            ));
+        }
+        if self.keep < 0 {
+            return Err(refused(format!(
+                "`keep` is {} bytes: it cannot be less than 0",
+                self.keep
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// One of the many databases of a folder ([`databases`]), and what its
+/// replicas follow, if the folder is replicated.
+struct OfMany {
+    log: Option<Arc<Log>>,
+    hub: Option<Arc<Hub>>,
+    name: String,
 }
 
 fn refused(message: String) -> Failure {
@@ -890,7 +987,10 @@ fn hold(database: &Arc<turso_core::Database>) -> Result<Holding, LimboError> {
         of: 0,
         prepared: HashMap::new(),
     };
-    connection.inner.set_busy_timeout(Duration::from_secs(30));
+    // Not long: other databases wait for the thread that asks.
+    connection
+        .inner
+        .set_busy_timeout(Duration::from_millis(100));
     connection.execute_batch("BEGIN")?;
     let held = Holding(connection);
     // The transaction begins at its first read.
@@ -935,44 +1035,56 @@ fn open(url: &str, mvcc: bool, role: Option<Role>) -> Result<Database, Failure> 
         }
         return open_replica(&path, follow);
     }
+    let shared = open_shared(url, path, read_only, mvcc, replication, None)?;
+    Ok(Database {
+        shared: Arc::new(shared),
+        pin: None,
+    })
+}
+
+/// Opens the database file at `path`, which `url` named; `many` for one of
+/// the many databases of a folder, whose replication is the folder's.
+fn open_shared(
+    url: &str,
+    path: String,
+    read_only: bool,
+    mvcc: bool,
+    replication: Option<Wanted>,
+    many: Option<OfMany>,
+) -> Result<Shared, Failure> {
     let mut listener = None;
-    let mut log = None;
+    let mut log = many.as_ref().and_then(|m| m.log.clone());
     if let Some(wanted) = &replication {
         if path == ":memory:" || read_only {
             return Err(refused(format!(
                 "\"{url}\" cannot be replicated: the writer of a replication writes a file"
             )));
         }
-        if wanted.token.is_empty() {
-            return Err(refused(
-                "the token of a replication is empty: give both sides the same secret".into(),
-            ));
-        }
-        if wanted.keep < 0 {
-            return Err(refused(format!(
-                "`keep` is {} bytes: it cannot be less than 0",
-                wanted.keep
-            )));
-        }
-        listener = Some(replication::listen(&wanted.listen).map_err(|e| {
+        wanted.check()?;
+        listener = Some(hub::listen(&wanted.listen).map_err(|e| {
             refused(format!(
                 "the writer of {path} cannot listen at {}: {e}",
                 wanted.listen
             ))
         })?);
-        let opened = Log::open(Path::new(&path), wanted.keep as u64)
+        let opened = Log::open(Path::new(&path), wanted.keep as u64, false)
             .map_err(|e| refused(format!("cannot keep the log of {path}: {e}")))?;
         log = Some(Arc::new(opened));
     }
     let database =
         open_database(&path, read_only, log.clone()).map_err(|e| not_opened(&path, e))?;
     let mut shared = shared_of(Arc::new(Opened::new(database)), mvcc, None);
+    if many.is_some() {
+        shared.many = true;
+        // Thousands of them: each keeps few connections.
+        shared.most = 2;
+    }
     if let Some(log) = &log {
-        // Marks the connections; the address is known once it serves.
+        // Marks the connections.
         shared.writer = Some(Writer {
             log: log.clone(),
-            at: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
-            serving: None,
+            hub: many.as_ref().and_then(|m| m.hub.clone()),
+            name: many.map_or(String::new(), |m| m.name),
         });
     }
     // The first connection sets the mode, which the file keeps: a file in
@@ -990,32 +1102,23 @@ fn open(url: &str, mvcc: bool, role: Option<Role>) -> Result<Database, Failure> 
             .execute_batch("BEGIN IMMEDIATE; COMMIT")
             .map_err(failure)?;
     }
+    if log.as_ref().is_some_and(|log| log.foreign()) {
+        // A log written without replication, or by another writer:
+        // its frames name no tables, so they go into the file, which a
+        // replica copies, before any replica is served.
+        (first.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")).map_err(failure)?;
+    }
     if let (Some(log), Some(listener), Some(wanted)) = (&log, listener, replication) {
-        if log.foreign() {
-            // A log written without replication, or by another writer:
-            // its frames name no tables, so they go into the file, which a
-            // replica copies, before any replica is served.
-            (first.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")).map_err(failure)?;
-        }
-        // Weak: the threads that serve replicas do not keep the file open
-        // once the program closes the database.
-        let database = Arc::downgrade(&shared.opened.database());
-        let serving = Arc::new(Serving::new(
-            log.clone(),
-            wanted.token,
-            wanted.tls,
-            Box::new(move || {
-                let database = (database.upgrade())
-                    .ok_or_else(|| std::io::Error::other("the database is closed"))?;
-                let held = hold(&database).map_err(std::io::Error::other)?;
-                Ok(Box::new(held) as Box<dyn Send>)
-            }),
-        ));
-        let at = replication::serve(listener, serving.clone())
-            .map_err(|e| refused(format!("the writer of {path} cannot serve: {e}")))?;
+        let alone = Alone {
+            log: log.clone(),
+            database: Arc::downgrade(&shared.opened.database()),
+        };
+        let cannot = |e| refused(format!("the writer of {path} cannot serve: {e}"));
+        let source = Box::new(alone);
+        let hub = Hub::new(&listener, log.id, wanted.token, wanted.tls, source).map_err(cannot)?;
+        hub.serve(listener).map_err(cannot)?;
         if let Some(writer) = &mut shared.writer {
-            writer.at = at;
-            writer.serving = Some(serving);
+            writer.hub = Some(hub);
         }
     }
     shared
@@ -1023,9 +1126,7 @@ fn open(url: &str, mvcc: bool, role: Option<Role>) -> Result<Database, Failure> 
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(first);
-    Ok(Database {
-        shared: Arc::new(shared),
-    })
+    Ok(shared)
 }
 
 /// Why the file at `path` did not open.
@@ -1072,6 +1173,7 @@ fn shared_of(opened: Arc<Opened>, mvcc: bool, follow: Option<Arc<Follow>>) -> Sh
         written: Condvar::new(),
         writer: None,
         follow,
+        many: false,
     }
 }
 
@@ -1079,7 +1181,7 @@ fn shared_of(opened: Arc<Opened>, mvcc: bool, follow: Option<Arc<Follow>>) -> Sh
 /// is a copy just taken, which the file is given.
 fn open_followed(
     path: &str,
-    copied: Option<replica::Place>,
+    copied: Option<replication::Place>,
 ) -> Result<Arc<turso_core::Database>, Failure> {
     let database = open_database(path, false, None).map_err(|e| not_opened(path, e))?;
     let setup = database.connect().map_err(failure)?;
@@ -1137,11 +1239,12 @@ fn open_replica(path: &str, follow: Box<Follow>) -> Result<Database, Failure> {
         reached = follow.reach(at);
     }
     let stream = match reached {
-        Ok((mut stream, id)) => {
-            let message = replication::receive(&mut stream)
+        Ok((mut stream, _)) => {
+            let message = (stream.receive())
                 .map_err(|e| refused(format!("the replica lost its writer at {writer}: {e}")))?;
             match message {
                 replication::Message::Copy {
+                    writer: id,
                     generation,
                     database,
                     wal,
@@ -1154,7 +1257,14 @@ fn open_replica(path: &str, follow: Box<Follow>) -> Result<Database, Failure> {
                 replication::Message::Refused(why) => {
                     return Err(refused(format!("the writer at {writer} refused: {why}")))
                 }
-                other => first = Some(other),
+                other => match replica::ended(&other) {
+                    Some(why) => {
+                        return Err(refused(format!(
+                            "the replica cannot follow the writer at {writer}: {why}"
+                        )))
+                    }
+                    None => first = Some(other),
+                },
             }
             Some(stream)
         }
@@ -1220,6 +1330,7 @@ fn open_replica(path: &str, follow: Box<Follow>) -> Result<Database, Failure> {
         .push(first);
     Ok(Database {
         shared: Arc::new(shared),
+        pin: None,
     })
 }
 
@@ -1287,7 +1398,7 @@ pub fn turso_wait_migrations(
 
 /// The position of a database as text: the writer's id, the generation
 /// and the offset, `.` between them; the id is empty without replication.
-fn position_text(at: Option<replica::Place>) -> (String, i64, i64) {
+fn position_text(at: Option<replication::Place>) -> (String, i64, i64) {
     match at {
         Some((writer, generation, offset)) => {
             (replication::hex(&writer), generation as i64, offset as i64)
@@ -1298,7 +1409,7 @@ fn position_text(at: Option<replica::Place>) -> (String, i64, i64) {
 
 /// How far the database is: on the writer what it has committed, on a
 /// replica what it has applied.
-fn position_of(shared: &Shared) -> Option<replica::Place> {
+fn position_of(shared: &Shared) -> Option<replication::Place> {
     if let Some(writer) = &shared.writer {
         let (generation, offset) = writer.log.position();
         return Some((writer.log.id, generation, replication::settled(offset)));
@@ -1425,7 +1536,7 @@ fn status(shared: &Shared) -> Answer {
             &columns,
             vec![row(
                 "writer",
-                writer.at.to_string(),
+                (writer.hub.as_ref()).map_or(String::new(), |hub| hub.at().to_string()),
                 true,
                 at,
                 Some(0),
@@ -1437,7 +1548,7 @@ fn status(shared: &Shared) -> Answer {
     if let Some(follow) = &shared.follow {
         let ready = follow.check();
         let state = follow.state();
-        let heard = state.heard.map(|t| t.elapsed().as_millis() as i64);
+        let heard = (follow.last_heard(&state)).map(|t| t.elapsed().as_millis() as i64);
         let r = row(
             "replica",
             follow.writer.clone(),
@@ -1454,20 +1565,18 @@ fn status(shared: &Shared) -> Answer {
 
 /// The replicas connected to a writer, and how far each has been sent.
 fn replicas(shared: &Shared) -> Answer {
-    let serving = shared.writer.as_ref().and_then(|w| w.serving.as_ref());
-    let rows = (serving
-        .map(|s| s.replicas())
-        .unwrap_or_default()
-        .into_iter())
-    .map(|(address, at)| {
-        let (g, o) = at.unwrap_or((0, 0));
-        vec![
-            Value::Text(address.to_string()),
-            Value::Int(g as i64),
-            Value::Int(o as i64),
-        ]
-    })
-    .collect();
+    let writer = shared.writer.as_ref();
+    let sent = writer.and_then(|w| Some(w.hub.as_ref()?.replicas(&w.name)));
+    let rows = (sent.unwrap_or_default().into_iter())
+        .map(|(address, at)| {
+            let (g, o) = at.unwrap_or((0, 0));
+            vec![
+                Value::Text(address.to_string()),
+                Value::Int(g as i64),
+                Value::Int(o as i64),
+            ]
+        })
+        .collect();
     texts(&["address", "generation", "offset"], rows)
 }
 
@@ -1575,6 +1684,7 @@ fn begin(db: &Database, migration: bool) -> Result<Transaction, Failure> {
             lost: None,
         }),
         migration,
+        _pin: db.pin.clone(),
     })
 }
 
@@ -1695,19 +1805,28 @@ pub fn turso_finish(tx: &Transaction, commit: i64) -> Result<i64, Failure> {
 }
 
 /// Closes the idle connections; the others close when they come back. A
-/// writer first sends its replicas what is left of its log.
+/// writer first sends its replicas what is left of its log. One of the many
+/// databases of a folder is the folder's to close: here nothing happens.
 #[export(blocking)]
 pub fn turso_close(db: &Database) -> i64 {
-    let mut idle = db.shared.idle.lock().unwrap_or_else(|e| e.into_inner());
-    db.shared.closed.store(true, Ordering::SeqCst);
-    idle.clear();
-    if let Some(writer) = &db.shared.writer {
-        replication::stop(&writer.log, writer.at, writer.serving.as_deref());
-    }
-    if let Some(follow) = &db.shared.follow {
-        follow.stop();
+    if db.pin.is_none() {
+        close_shared(&db.shared);
     }
     0
+}
+
+fn close_shared(shared: &Shared) {
+    let mut idle = shared.idle.lock().unwrap_or_else(|e| e.into_inner());
+    shared.closed.store(true, Ordering::SeqCst);
+    idle.clear();
+    if let Some(writer) = &shared.writer {
+        if let (Some(hub), false) = (&writer.hub, shared.many) {
+            hub.stop();
+        }
+    }
+    if let Some(follow) = &shared.follow {
+        follow.stop();
+    }
 }
 
 #[cfg(test)]

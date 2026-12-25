@@ -1,0 +1,224 @@
+let titles = (db: Turso.t): result<string, Sql.sqlError> => {
+  let all = db->Query.all(Tenant.projects->Query.sortBy(p => p.id, Query.Asc))?
+  Ok(all->Array.map(p => p.title)->Array.join(", "))
+}
+
+let add = (db: Turso.t, title: string): result<unit, Sql.sqlError> =>
+  db
+  ->Query.run(Query.insert(Tenant.projects, {title: title}))
+  ->Result.map(_ => ())
+
+let why = (r: result<'a, Sql.sqlError>): string =>
+  switch r {
+  | Ok(_) => "no error"
+  | Error(e) => Sql.message(e)
+  }
+
+let open10 = (
+  dir: string,
+  ran: Shared.t<int>,
+): result<Turso.Databases.t, Sql.sqlError> =>
+  Turso.Databases.connect(dir, ~maxOpen=10, ~prepare=db => {
+    let _ = ran->Shared.update(n => n + 1)
+    db->Query.migrate(Tenant.schema)
+  })
+
+// The first port from 7491 at which the writer of the folder listens.
+let writerAt = (
+  dir: string,
+): result<(Turso.Databases.t, string), Sql.sqlError> => {
+  for port in 7491 to 7590 {
+    let listen = `127.0.0.1:${port}`
+    let role = Turso.Writer({listen, token: "secret"})
+    let opened =
+      Turso.Databases.connect(
+        dir,
+        ~replication=role,
+        ~prepare=db => db->Query.migrate(Tenant.schema),
+      )
+    switch opened {
+    | Ok(all) => return Ok((all, listen))
+    | Error(e) if Sql.message(e)->String.includes("in use") => ()
+    | Error(e) => return Error(e)
+    }
+  }
+  Error(Sql.Connection("no port free from 7491 to 7590"))
+}
+
+// The folder on another machine, which reads what the writer writes.
+let followed = (dir: string): result<unit, Sql.sqlError> => {
+  let (writer, address) = writerAt(dir)?
+  let replica =
+    Turso.Databases.connect(
+      `${dir}-replica`,
+      ~replication=Turso.Replica({writer: address, token: "secret"}),
+      ~prepare=db => db->Query.migrate(Tenant.schema),
+    )?
+  writer->Turso.Databases.create("late")?
+  let same = Shared.make(0)
+  Task.scope(s => {
+    for task in 0 to 7 {
+      s->Task.spawn(() => {
+        for n in 0 to 9 {
+          let name = `t${(task * 3 + n) % 12 + 2}`
+          // Written there and read here, by the position in between.
+          let at = writer->Turso.Databases.use(name, db => {
+            add(db, `${name} ${task} ${n}`)?
+            Ok(Turso.position(db))
+          })
+          let read = at->Result.flatMap(at =>
+            replica->Turso.Databases.use(name, db => {
+              db->Turso.waitFor(at)?
+              titles(db)
+            }))
+          switch read {
+          | Ok(all) if all->String.includes(`${name} ${task} ${n}`) => {
+            let _ = same->Shared.update(k => k + 1)
+          }
+          | other => Console.log(why(other))
+          }
+        }
+      })
+    }
+  })
+  Console.log(`read on the replica: ${same->Shared.get} of 80`)
+  let late = replica->Turso.Databases.use("late", titles)?
+  let ready = replica->Turso.Databases.use(
+    "late",
+    db => Ok(Turso.replication(db)->Option.map(r => r.ready) == Some(true)),
+  )?
+  Console.log(`late: ${late}, ready: ${ready}`)
+  let now = Turso.Databases.status(replica)
+  Console.log(
+    `here: ${now.databases}, connected: ${now.connected}, replicas: ${Turso.Databases.status(writer).replicas}`,
+  )
+  Console.log(
+    `has t40: ${replica->Turso.Databases.has("t40")}, nobody: ${replica->Turso.Databases.has("nobody")}`,
+  )
+  Console.log(
+    why(replica->Turso.Databases.use("late", db => add(db, "no")))
+    ->String.includes("writes go to its writer"),
+  )
+  Console.log(
+    why(replica->Turso.Databases.create("mine"))
+    ->String.includes("made on their writer"),
+  )
+  writer->Turso.Databases.remove("late")?
+  let mut waited = 0
+  while replica->Turso.Databases.has("late") && waited < 200 {
+    Task.sleep(~ms=20)
+    waited = waited + 1
+  }
+  Console.log(`late is there: ${replica->Turso.Databases.has("late")}`)
+  Turso.Databases.close(replica)
+  Turso.Databases.close(writer)
+  Ok()
+}
+
+pub let main = (args: array<string>): result<unit, Sql.sqlError> => {
+  let dir = args->Array.unsafeGet(0)
+  let ran = Shared.make(0)
+  let tenants = open10(dir, ran)?
+  // Forty tenants, ten open at most, written to by eight tasks at once.
+  for i in 1 to 40 { tenants->Turso.Databases.create(`t${i}`)? }
+  let failed = Shared.make(0)
+  Task.scope(s => {
+    for task in 0 to 7 {
+      s->Task.spawn(() => {
+        for n in 0 to 49 {
+          let i = (task * 7 + n * 13) % 40 + 1
+          let done = tenants->Turso.Databases.use(`t${i}`, db => {
+            add(db, `of ${i}`)?
+            // The others need this worker, and the database stays open.
+            Task.sleep(~ms=1)
+            add(db, `of ${i}`)
+          })
+          if Result.isError(done) {
+            Console.log(why(done))
+            let _ = failed->Shared.update(k => k + 1)
+          }
+        }
+      })
+    }
+  })
+  let mut rows = 0
+  let mut strays = 0
+  for i in 1 to 40 {
+    let all =
+      tenants
+      ->Turso.Databases.use(`t${i}`, db => Query.all(db, Tenant.projects))?
+    rows = rows + Array.length(all)
+    strays =
+      strays
+        + Array.length(
+          all->Array.filter(p => p.title != "template" && p.title != `of ${i}`),
+        )
+  }
+  let now = Turso.Databases.status(tenants)
+  Console.log(
+    `${rows - 40} rows, ${strays} strays, ${failed->Shared.get} errors`,
+  )
+  Console.log(
+    `${now.databases} databases, at most 10 open: ${now.opened <= 10}, in use: ${now.used}`,
+  )
+  Console.log(`prepared once each: ${ran->Shared.get == 40}`)
+  Console.log(
+    tenants->Turso.Databases.names(~after="t38", ~limit=3)->Array.join(", "),
+  )
+  Console.log(why(tenants->Turso.Databases.use("nobody", titles)))
+  Console.log(why(tenants->Turso.Databases.create("t1")))
+  Console.log(why(tenants->Turso.Databases.create("../t1")))
+  // Given back though its task panics.
+  let panicked = Task.isolate(
+    () => tenants->Turso.Databases.use("t1", _ => panic("in use")),
+  )
+  Console.log(
+    `panicked: ${panicked->Result.isError}, in use: ${Turso.Databases.status(tenants).used}`,
+  )
+  tenants->Turso.Databases.remove("t1")?
+  Console.log(`t1 is there: ${tenants->Turso.Databases.has("t1")}`)
+  tenants->Turso.Databases.create("t1")?
+  Console.log(tenants->Turso.Databases.use("t1", titles)?)
+  Turso.Databases.close(tenants)
+  // The program again, after a deploy.
+  let again = Shared.make(0)
+  let tenants = open10(dir, again)?
+  let failures = tenants->Turso.Databases.prepareAll
+  Console.log(
+    `prepareAll: ${again->Shared.get}, failures: ${Array.length(failures)}`,
+  )
+  Turso.Databases.close(tenants)
+  // A migration that fails: the tenant is not made, and those there stay.
+  let broken =
+    Turso.Databases.connect(
+      dir,
+      ~prepare=_ => Error(Sql.Connection("no such column")),
+    )?
+  Console.log(why(broken->Turso.Databases.create("new")))
+  Console.log(
+    `new is there: ${broken->Turso.Databases.has("new")}, t2: ${broken->Turso.Databases.has("t2")}`,
+  )
+  Console.log(why(broken->Turso.Databases.use("t2", titles)))
+  Console.log(`failures: ${broken->Turso.Databases.prepareAll->Array.length}`)
+  Turso.Databases.close(broken)
+  // Served to replicas, and what they follow has an address.
+  let served =
+    Turso.Databases.connect(
+      dir,
+      ~replication=Turso.Writer({listen: "127.0.0.1:0", token: "secret"}),
+    )?
+  let before = served->Turso.Databases.use("t2", db => Ok(Turso.position(db)))?
+  served->Turso.Databases.use("t2", db => add(db, "served"))?
+  let after = served->Turso.Databases.use("t2", db => Ok(Turso.position(db)))?
+  Console.log(`t2 went on: ${before != after}`)
+  Console.log(`replicas: ${Turso.Databases.status(served).replicas}`)
+  Turso.Databases.close(served)
+  // A folder with databases of its own is no replica.
+  let replica = Turso.Replica({writer: "127.0.0.1:1", token: "secret"})
+  Console.log(
+    why(
+      Turso.Databases.connect(dir, ~replication=replica)->Result.map(_ => ()),
+    )->String.includes("has databases of its own"),
+  )
+  followed(dir)
+}

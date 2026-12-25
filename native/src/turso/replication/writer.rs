@@ -79,7 +79,14 @@ fn log_of(db: &Database) -> Arc<Log> {
 }
 
 fn address(db: &Database) -> SocketAddr {
-    db.shared.writer.as_ref().unwrap().at
+    db.shared
+        .writer
+        .as_ref()
+        .unwrap()
+        .hub
+        .as_ref()
+        .unwrap()
+        .at()
 }
 
 /// Every piece of the log from `(generation, offset)` to its synced end,
@@ -253,11 +260,32 @@ fn follow_over(
     match receive(&mut stream)? {
         Message::Accepted { proof, writer } => {
             assert!(proves(token, "writer", &theirs, &ours, &proof));
-            send(&mut stream, &Message::From(from))?;
+            let follow = Message::Follow {
+                name: String::new(),
+                at: from,
+            };
+            send_on(&mut stream, 1, &follow)?;
             Ok(Follower { stream, writer })
         }
         Message::Refused(why) => Err(io::Error::new(io::ErrorKind::PermissionDenied, why)),
         other => panic!("{other:?}"),
+    }
+}
+
+/// The next message that is not a beat, dealt with at once.
+fn take_next(follower: &mut Follower) -> Message {
+    loop {
+        let message = receive(&mut follower.stream).unwrap();
+        match &message {
+            Message::Beat => continue,
+            Message::Frames { bytes, .. } | Message::Piece(bytes) => {
+                let took = Message::Took(bytes.len() as u64);
+                // The writer may have ended.
+                let _ = send_on(&mut follower.stream, 1, &took);
+            }
+            _ => {}
+        }
+        return message;
     }
 }
 
@@ -286,6 +314,8 @@ struct Replica {
     database: Option<Arc<turso_core::Database>>,
     tables: BTreeMap<u64, String>,
     at: Option<([u8; 16], u64, u64)>,
+    /// Where the writer last said it was.
+    told: Option<(u64, u64)>,
 }
 
 impl Replica {
@@ -295,14 +325,16 @@ impl Replica {
             database: None,
             tables: BTreeMap::new(),
             at: None,
+            told: None,
         }
     }
 
     /// Takes the next message: a copy, frames, or where the writer is.
     fn take(&mut self, follower: &mut Follower) -> Message {
-        let message = receive(&mut follower.stream).unwrap();
+        let message = take_next(follower);
         match &message {
             Message::Copy {
+                writer: _,
                 generation,
                 database,
                 wal,
@@ -310,7 +342,7 @@ impl Replica {
                 let mut read = |len: u64| {
                     let mut bytes = Vec::new();
                     while (bytes.len() as u64) < len {
-                        let Message::Piece(piece) = receive(&mut follower.stream).unwrap() else {
+                        let Message::Piece(piece) = take_next(follower) else {
                             panic!("a copy cut short");
                         };
                         bytes.extend(piece);
@@ -338,6 +370,7 @@ impl Replica {
                 self.apply(*generation, *start, *seed, bytes);
                 self.at = Some((follower.writer, *generation, start + bytes.len() as u64));
             }
+            Message::At { generation, offset } => self.told = Some((*generation, *offset)),
             _ => {}
         }
         message
@@ -774,21 +807,13 @@ fn two_processes() {
     // its last generation has no frames, and the replica is at the end of
     // the one before.)
     let deadline = Instant::now();
-    loop {
+    while replica.told != Some((generation, offset)) {
         assert!(
             deadline.elapsed() < Duration::from_secs(30),
             "{:?}",
             replica.at
         );
-        if let Message::At {
-            generation: g,
-            offset: o,
-        } = replica.take(&mut follower)
-        {
-            if (g, o) == (generation, offset) {
-                break;
-            }
-        }
+        replica.take(&mut follower);
     }
     let _ = child.kill();
     let _ = child.wait();
