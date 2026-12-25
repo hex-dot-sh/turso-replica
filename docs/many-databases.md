@@ -308,6 +308,22 @@ Diterima kalau, di Linux dengan 1 writer dan 2 replica:
   tenant lain.
 - Semua test v0.0.1 lolos, dengan dan tanpa TLS.
 
+Yang terukur (Linux arm64 di Docker, writer dan satu replica sungguhan dalam
+satu proses, 2026-12-25; mesin juga dipakai pekerjaan lain):
+
+| | 2.000 di disk | 50.000 di disk |
+|---|---|---|
+| `use` pertama di replica, 1.000 tenant, p50 / p99 | 43 / 92 ms | 39 / 142 ms |
+| Dari commit sampai terbaca, p50 / p99 | 0,2 / 2,1 ms | 1,4 / 9,5 ms |
+| Sama, selama salinan 1 GB, p50 / p99 | 0,3 / 0,9 ms | 4,4 / 75 ms |
+| Thread writer / replica | 3 / 10 | 3 / 10 |
+| Memori keduanya bersama, 1.000 aktif di masing-masing | 1,0 GB | 1,0 GB |
+
+`kill -9` tiga kali saat menulis lolos dengan 1.000 tenant (macOS;
+`a_writer_killed_loses_no_tenant_a_row` dengan `TENANTS=1000`, 40 kalau tidak
+disebut). Belum diukur: memori writer sendiri, perbandingan 20% dengan v0.0.1,
+dua replica folder sungguhan sekaligus, dan Linux x86-64.
+
 ## Risiko
 
 - **TLS dengan dua thread.** `rustls` memakai satu state untuk membaca dan
